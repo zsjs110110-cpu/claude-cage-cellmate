@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PI_CODING_AGENT_DIR="${PI_GPT_DIR:-$HOME/.pi-gpt-agent}"
+export PI_OFFLINE=1
+export PI_TELEMETRY=0
+mkdir -p "$PI_CODING_AGENT_DIR"
+chmod 700 "$PI_CODING_AGENT_DIR" || true
+
+unset OPENAI_API_KEY ANTHROPIC_API_KEY
+export CCR_CLIENT_TOKEN="$(tr -d '\r\n' < /etc/cage-ccr/client.token)"
+
+# Ensure default settings (256k compaction reserve + quiet startup) exist
+if [ ! -f "$PI_CODING_AGENT_DIR/settings.json" ]; then
+  cat > "$PI_CODING_AGENT_DIR/settings.json" <<'JSON'
+{
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  },
+  "quietStartup": true
+}
+JSON
+fi
+
+# Dynamically sync models.json from local CCR /v1/models so new models work immediately
+python3 - <<'PY'
+import json, os, urllib.request
+
+agent_dir = os.environ["PI_CODING_AGENT_DIR"]
+tok = os.environ["CCR_CLIENT_TOKEN"]
+base_url = os.environ.get("PI_CCR_BASE_URL", "http://127.0.0.1:3456/v1").rstrip("/")
+models_path = os.path.join(agent_dir, "models.json")
+
+req = urllib.request.Request(f"{base_url}/models", headers={"Authorization": f"Bearer {tok}"})
+ids = []
+try:
+    with urllib.request.urlopen(req, timeout=5) as r:
+        data = json.loads(r.read().decode("utf-8")).get("data") or []
+        for item in data:
+            mid = item.get("id")
+            if isinstance(mid, str) and mid.strip():
+                mid = mid.strip()
+                if mid.startswith("openai/"):
+                    mid = mid[len("openai/"):]
+                if mid not in ids:
+                    ids.append(mid)
+except Exception:
+    pass
+
+if not ids:
+    ids = ["gpt-6.2-sol"]
+
+# 256 KiB (262144) + 16384 reserveTokens = 278528 so pi auto-compacts at 256k tokens
+model_defs = [
+    {
+        "id": mid,
+        "name": mid,
+        "reasoning": True,
+        "input": ["text", "image"],
+        "contextWindow": 278528,
+        "maxTokens": 32768,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    }
+    for mid in ids
+]
+
+cfg = {
+    "providers": {
+        "ccr": {
+            "baseUrl": base_url,
+            "api": "openai-responses",
+            "apiKey": "CCR_CLIENT_TOKEN",
+            "models": model_defs,
+        }
+    }
+}
+new_raw = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+old_raw = open(models_path, "r", encoding="utf-8").read() if os.path.exists(models_path) else ""
+if new_raw != old_raw:
+    tmp = models_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_raw)
+    os.replace(tmp, models_path)
+PY
+
+exec /opt/cage-pi/node_modules/.bin/pi "$@"

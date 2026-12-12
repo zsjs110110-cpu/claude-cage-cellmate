@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdio MCP server exposing local claude-gpt CLI (CCR + OpenAI) with non-blocking async jobs."""
+"""Stdio MCP server exposing local pi-gpt (default) / claude-gpt CLIs via CCR + OpenAI."""
 
 from __future__ import annotations
 
@@ -18,8 +18,30 @@ from typing import Any
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MODEL = "gpt-6.2-sol"
-ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_BACKEND = "pi"
+ALLOWED_BACKENDS = ("pi", "claude")
+ALLOWED_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 ALLOWED_PERMISSION_MODES = ("default", "acceptEdits", "dontAsk", "bypassPermissions", "plan")
+
+PI_TOOL_ALIASES = {
+    "read": "read",
+    "grep": "grep",
+    "glob": "find",
+    "find": "find",
+    "ls": "ls",
+    "bash": "bash",
+    "edit": "edit",
+    "write": "write",
+}
+CLAUDE_TOOL_ALIASES = {
+    "read": "Read",
+    "grep": "Grep",
+    "glob": "Glob",
+    "find": "Glob",
+    "bash": "Bash",
+    "edit": "Edit",
+    "write": "Write",
+}
 
 JOB_LOG_DIR = "/tmp/gpt-relay-jobs"
 MAX_MCP_WAIT_SEC = 50
@@ -36,8 +58,8 @@ TOOLS = [
     {
         "name": "ask_gpt_cli",
         "description": (
-            "Delegate a prompt or workspace task to the local unlogged claude-gpt CLI "
-            "(routed via local CCR gateway to OpenAI Responses API). "
+            "Delegate a prompt or workspace task to the local unlogged pi-gpt CLI (default, minimal prompt) "
+            "or claude-gpt CLI, routed via local CCR gateway to OpenAI Responses API. "
             "Supports any model available in gpt_list_models (defaults to gpt-6.2-sol) and configurable reasoning effort. "
             "Waits up to wait_sec (default 45s, max 50s to avoid client MCP 60s timeout); "
             "if still running, returns status='running' with a job_id for gpt_job_status."
@@ -49,7 +71,7 @@ TOOLS = [
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "The prompt or task instruction for claude-gpt.",
+                    "description": "The prompt or task instruction for the worker CLI.",
                 },
                 "model": {
                     "type": "string",
@@ -60,22 +82,28 @@ TOOLS = [
                     "type": "string",
                     "enum": list(ALLOWED_EFFORTS),
                     "default": "high",
-                    "description": "Reasoning effort level passed to claude-gpt (--effort).",
+                    "description": "Reasoning effort / thinking level (default high; pi supports off/minimal/low/medium/high/xhigh).",
+                },
+                "backend": {
+                    "type": "string",
+                    "enum": list(ALLOWED_BACKENDS),
+                    "default": DEFAULT_BACKEND,
+                    "description": "CLI backend: 'pi' (default, lightweight coding agent) or 'claude' (legacy claude-gpt).",
                 },
                 "tools": {
                     "type": "string",
-                    "default": "Read,Grep,Glob",
-                    "description": "Comma-separated tools to enable (empty string disables tools).",
+                    "default": "read,grep,find,ls",
+                    "description": "Comma-separated tools to enable (pi: read,grep,find,ls,bash,edit,write; empty string disables tools).",
                 },
                 "allowed_tools": {
                     "type": "string",
                     "default": "Read,Grep,Glob",
-                    "description": "Comma-separated tools pre-allowed in non-interactive mode.",
+                    "description": "Optional pre-allowed tools (used only when backend='claude').",
                 },
                 "permission_mode": {
                     "type": "string",
                     "enum": list(ALLOWED_PERMISSION_MODES),
-                    "description": "Optional CLI --permission-mode (e.g. acceptEdits when Edit/Write is allowed).",
+                    "description": "Optional --permission-mode (used only when backend='claude').",
                 },
                 "workdir": {
                     "type": "string",
@@ -177,7 +205,7 @@ TOOLS = [
 
 
 class GptJob:
-    """Tracks one background claude-gpt invocation with live stream-json and stderr capture."""
+    """Tracks one background pi-gpt or claude-gpt invocation with live JSONL and stderr capture."""
 
     def __init__(
         self,
@@ -188,6 +216,7 @@ class GptJob:
         model: str,
         effort: str,
         timeout_sec: int,
+        backend: str = DEFAULT_BACKEND,
     ) -> None:
         self.job_id = job_id
         self.cmd = cmd
@@ -196,6 +225,7 @@ class GptJob:
         self.model = model
         self.effort = effort
         self.timeout_sec = timeout_sec
+        self.backend = backend
         self.created_at = time.time()
         self.finished_at: float | None = None
         self.status = "starting"
@@ -207,6 +237,18 @@ class GptJob:
         self.turns_seen = 0
         self.last_event = "starting"
         self.final_result: dict[str, Any] | None = None
+        self.pi_agent_end_seen = False
+        self.pi_last_stop_reason: str | None = None
+        self.pi_last_error: str | None = None
+        self.pi_session_id: str | None = None
+        self.pi_usage: dict[str, int] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.pi_total_cost_usd = 0.0
         self.stderr_tail: deque[str] = deque(maxlen=60)
         self.stdout_tail: deque[str] = deque(maxlen=40)
         self.launch_error: str | None = None
@@ -292,28 +334,75 @@ class GptJob:
                 continue
             t = obj.get("type")
             with self.lock:
-                if t == "system":
-                    self.last_event = f"system:{obj.get('subtype', 'init')}"
-                elif t == "assistant":
-                    self.turns_seen += 1
-                    blocks = obj.get("message", {}).get("content", [])
-                    if isinstance(blocks, list):
-                        for blk in blocks:
-                            if not isinstance(blk, dict):
-                                continue
-                            btype = blk.get("type")
-                            if btype == "text":
-                                txt = blk.get("text", "")
-                                if txt:
-                                    self.assistant_texts.append(txt)
-                                    self.last_event = f"assistant_text(len={len(txt)})"
-                            elif btype == "tool_use":
-                                self.last_event = f"tool_use:{blk.get('name', 'unknown')}"
-                elif t == "user":
-                    self.last_event = "tool_result"
-                elif t == "result":
-                    self.final_result = obj
-                    self.last_event = f"result:{obj.get('subtype', 'done')}"
+                if self.backend == "pi":
+                    self._handle_pi_event_locked(obj, t)
+                else:
+                    self._handle_claude_event_locked(obj, t)
+
+    def _handle_claude_event_locked(self, obj: dict[str, Any], t: Any) -> None:
+        if t == "system":
+            self.last_event = f"system:{obj.get('subtype', 'init')}"
+        elif t == "assistant":
+            self.turns_seen += 1
+            blocks = obj.get("message", {}).get("content", [])
+            if isinstance(blocks, list):
+                for blk in blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text":
+                        txt = blk.get("text", "")
+                        if txt:
+                            self.assistant_texts.append(txt)
+                            self.last_event = f"assistant_text(len={len(txt)})"
+                    elif btype == "tool_use":
+                        self.last_event = f"tool_use:{blk.get('name', 'unknown')}"
+        elif t == "user":
+            self.last_event = "tool_result"
+        elif t == "result":
+            self.final_result = obj
+            self.last_event = f"result:{obj.get('subtype', 'done')}"
+
+    def _handle_pi_event_locked(self, obj: dict[str, Any], t: Any) -> None:
+        if t == "session":
+            self.pi_session_id = obj.get("id")
+            self.last_event = "session"
+        elif t == "turn_start":
+            self.turns_seen += 1
+            self.last_event = f"turn_start:{self.turns_seen}"
+        elif t == "tool_execution_start":
+            self.last_event = f"tool_use:{obj.get('toolName', 'unknown')}"
+        elif t == "tool_execution_end":
+            self.last_event = f"tool_result:{obj.get('toolName', 'unknown')}"
+        elif t == "compaction_start":
+            self.last_event = f"compaction:{obj.get('reason', 'threshold')}"
+        elif t == "message_end":
+            msg = obj.get("message") or {}
+            if msg.get("role") == "assistant":
+                self.pi_last_stop_reason = msg.get("stopReason")
+                if msg.get("errorMessage"):
+                    self.pi_last_error = str(msg.get("errorMessage"))
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    self.pi_usage["input_tokens"] += int(usage.get("input") or 0)
+                    self.pi_usage["output_tokens"] += int(usage.get("output") or 0)
+                    self.pi_usage["cache_read_input_tokens"] += int(usage.get("cacheRead") or 0)
+                    self.pi_usage["cache_creation_input_tokens"] += int(usage.get("cacheWrite") or 0)
+                    self.pi_usage["total_tokens"] += int(usage.get("totalTokens") or 0)
+                    cost = usage.get("cost")
+                    if isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)):
+                        self.pi_total_cost_usd += float(cost["total"])
+                blocks = msg.get("content") or []
+                if isinstance(blocks, list):
+                    for blk in blocks:
+                        if isinstance(blk, dict) and blk.get("type") == "text":
+                            txt = blk.get("text", "")
+                            if txt:
+                                self.assistant_texts.append(txt)
+                                self.last_event = f"assistant_text(len={len(txt)})"
+        elif t == "agent_end":
+            self.pi_agent_end_seen = True
+            self.last_event = "agent_end"
 
     def _read_stderr(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
@@ -373,6 +462,25 @@ class GptJob:
                 self.status = "cancelled"
             elif timed_out:
                 self.status = "timed_out"
+            elif self.backend == "pi":
+                empty_zero_resp = (
+                    not self.assistant_texts
+                    and self.pi_usage["total_tokens"] == 0
+                    and self.pi_last_stop_reason == "stop"
+                )
+                if (
+                    rc == 0
+                    and self.pi_agent_end_seen
+                    and self.pi_last_stop_reason not in ("error", "aborted")
+                    and not empty_zero_resp
+                ):
+                    self.status = "completed"
+                else:
+                    if empty_zero_resp and not self.pi_last_error:
+                        self.pi_last_error = (
+                            "Empty assistant response with 0 tokens (upstream/gateway inline error or exhausted quota)."
+                        )
+                    self.status = "failed"
             elif self.final_result and not self.final_result.get("is_error", False):
                 self.status = "completed"
             else:
@@ -418,31 +526,56 @@ class GptJob:
             if self.launch_error:
                 return {"content": [{"type": "text", "text": self.launch_error}], "isError": True}
 
-            if not merged_text and fr:
-                merged_text = str(fr.get("result") or "").strip()
+            if self.backend == "pi":
+                ok = self.status == "completed"
+                raw_err = self.pi_last_error if not ok else None
+                structured: dict[str, Any] = {
+                    "ok": ok,
+                    "status": self.status,
+                    "backend": self.backend,
+                    "job_id": self.job_id,
+                    "text": merged_text,
+                    "num_turns": self.turns_seen,
+                    "duration_ms": int(elapsed_sec * 1000),
+                    "total_cost_usd": round(self.pi_total_cost_usd, 6) if self.pi_total_cost_usd else None,
+                    "usage": self.pi_usage,
+                    "session_id": self.pi_session_id,
+                    "is_error": not ok,
+                    "raw_error": raw_err,
+                    "exit_code": self.exit_code,
+                    "model_requested": self.model,
+                    "effort_requested": self.effort,
+                    "stderr_tail": stderr_list[-20:],
+                    "log_path": self.log_path,
+                }
+            else:
+                if not merged_text and fr:
+                    merged_text = str(fr.get("result") or "").strip()
 
-            ok = self.status == "completed"
-            structured: dict[str, Any] = {
-                "ok": ok,
-                "status": self.status,
-                "job_id": self.job_id,
-                "text": merged_text,
-                "num_turns": fr.get("num_turns") if fr else self.turns_seen,
-                "duration_ms": fr.get("duration_ms") if fr else int(elapsed_sec * 1000),
-                "total_cost_usd": fr.get("total_cost_usd") if fr else None,
-                "usage": fr.get("usage") if fr else None,
-                "session_id": fr.get("session_id") if fr else None,
-                "is_error": not ok,
-                "raw_error": fr.get("result") if (fr and fr.get("is_error")) else None,
-                "exit_code": self.exit_code,
-                "model_requested": self.model,
-                "effort_requested": self.effort,
-                "stderr_tail": stderr_list[-20:],
-                "log_path": self.log_path,
-            }
+                ok = self.status == "completed"
+                structured = {
+                    "ok": ok,
+                    "status": self.status,
+                    "backend": self.backend,
+                    "job_id": self.job_id,
+                    "text": merged_text,
+                    "num_turns": fr.get("num_turns") if fr else self.turns_seen,
+                    "duration_ms": fr.get("duration_ms") if fr else int(elapsed_sec * 1000),
+                    "total_cost_usd": fr.get("total_cost_usd") if fr else None,
+                    "usage": fr.get("usage") if fr else None,
+                    "session_id": fr.get("session_id") if fr else None,
+                    "is_error": not ok,
+                    "raw_error": fr.get("result") if (fr and fr.get("is_error")) else None,
+                    "exit_code": self.exit_code,
+                    "model_requested": self.model,
+                    "effort_requested": self.effort,
+                    "stderr_tail": stderr_list[-20:],
+                    "log_path": self.log_path,
+                }
 
             if not ok:
-                err_parts: list[str] = [f"claude-gpt {self.status} (job_id={self.job_id}, exit_code={self.exit_code}, elapsed={elapsed_sec}s)"]
+                cli_label = "pi-gpt" if self.backend == "pi" else "claude-gpt"
+                err_parts: list[str] = [f"{cli_label} {self.status} (job_id={self.job_id}, exit_code={self.exit_code}, elapsed={elapsed_sec}s)"]
                 if structured["raw_error"]:
                     err_parts.append(f"error: {structured['raw_error']}")
                 if stderr_list:
@@ -503,10 +636,29 @@ def _clamp_int(val: Any, default: int, min_v: int, max_v: int) -> int:
     return val
 
 
+def _map_tools(raw_tools: Any, backend: str) -> list[str]:
+    if not isinstance(raw_tools, str) or not raw_tools.strip():
+        return []
+    table = PI_TOOL_ALIASES if backend == "pi" else CLAUDE_TOOL_ALIASES
+    out: list[str] = []
+    for item in raw_tools.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        mapped = table.get(tok.lower(), tok)
+        if mapped not in out:
+            out.append(mapped)
+    return out
+
+
 def _handle_ask_gpt_cli(args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return {"content": [{"type": "text", "text": "Error: prompt must be a non-empty string."}], "isError": True}
+
+    backend = args.get("backend") or DEFAULT_BACKEND
+    if backend not in ALLOWED_BACKENDS:
+        return {"content": [{"type": "text", "text": f"Error: unsupported backend {backend}"}], "isError": True}
 
     raw_model = args.get("model") or DEFAULT_MODEL
     if not isinstance(raw_model, str) or not raw_model.strip():
@@ -525,37 +677,63 @@ def _handle_ask_gpt_cli(args: dict[str, Any]) -> dict[str, Any]:
     if permission_mode is not None and permission_mode not in ALLOWED_PERMISSION_MODES:
         return {"content": [{"type": "text", "text": f"Error: unsupported permission_mode {permission_mode}"}], "isError": True}
 
-    tools = args.get("tools", "Read,Grep,Glob")
+    default_tools = "read,grep,find,ls" if backend == "pi" else "Read,Grep,Glob"
+    raw_tools = args.get("tools", default_tools)
+    mapped_tools = _map_tools(raw_tools, backend)
     allowed_tools = args.get("allowed_tools", "Read,Grep,Glob")
     workdir = args.get("workdir")
     timeout_sec = _clamp_int(args.get("timeout_sec"), DEFAULT_JOB_TIMEOUT_SEC, 10, MAX_JOB_TIMEOUT_SEC)
     wait_sec = _clamp_int(args.get("wait_sec"), DEFAULT_MCP_WAIT_SEC, 0, MAX_MCP_WAIT_SEC)
 
     env = os.environ.copy()
-    env["CLAUDE_GPT_MODEL"] = f"openai/{model}"
 
-    cmd = [
-        "/usr/local/bin/claude-gpt",
-        "-p", prompt,
-        "--effort", effort,
-        "--autocompact", "256k",
-        "--exclude-dynamic-system-prompt-sections",
-        "--no-session-persistence",
-        "--strict-mcp-config",
-        "--mcp-config", '{"mcpServers":{}}',
-        "--output-format", "stream-json",
-        "--verbose",
-    ]
-    if permission_mode:
-        cmd += ["--permission-mode", permission_mode]
-    if isinstance(tools, str):
-        cmd += ["--tools", tools]
-    if isinstance(allowed_tools, str) and allowed_tools:
-        cmd += ["--allowedTools", allowed_tools]
+    if backend == "pi":
+        pi_thinking = "xhigh" if effort == "max" else effort
+        cmd = [
+            "/usr/local/bin/pi-gpt",
+            "--provider", "ccr",
+            "--model", model,
+            "--thinking", pi_thinking,
+            "--mode", "json",
+            "--print",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--offline",
+        ]
+        if mapped_tools:
+            cmd += ["--tools", ",".join(mapped_tools)]
+        else:
+            cmd.append("--no-tools")
+        safe_prompt = ("\n" + prompt) if prompt.startswith(("-", "@")) else prompt
+        cmd.append(safe_prompt)
+    else:
+        claude_effort = "low" if effort in ("off", "minimal") else effort
+        env["CLAUDE_GPT_MODEL"] = f"openai/{model}"
+        cmd = [
+            "/usr/local/bin/claude-gpt",
+            "-p", prompt,
+            "--effort", claude_effort,
+            "--autocompact", "256k",
+            "--exclude-dynamic-system-prompt-sections",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}',
+            "--output-format", "stream-json",
+            "--verbose",
+        ]
+        if permission_mode:
+            cmd += ["--permission-mode", permission_mode]
+        if isinstance(raw_tools, str):
+            cmd += ["--tools", ",".join(mapped_tools) if mapped_tools else ""]
+        if isinstance(allowed_tools, str) and allowed_tools:
+            cmd += ["--allowedTools", allowed_tools]
 
     cwd = workdir if isinstance(workdir, str) and workdir.strip() and os.path.isdir(workdir) else None
     job_id = uuid.uuid4().hex[:12]
-    job = GptJob(job_id, cmd, env, cwd, model, effort, timeout_sec)
+    job = GptJob(job_id, cmd, env, cwd, model, effort, timeout_sec, backend=backend)
     with JOBS_LOCK:
         _prune_old_jobs_locked()
         JOBS[job_id] = job
@@ -708,7 +886,7 @@ def _dispatch_message(msg: dict[str, Any]) -> None:
             "result": {
                 "protocolVersion": ver,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "gpt-relay", "version": "0.2.0"},
+                "serverInfo": {"name": "gpt-relay", "version": "0.3.0"},
             },
         })
     elif method == "ping":

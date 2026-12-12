@@ -1,7 +1,7 @@
 {
   "name": "gpt-relay",
   "displayName": "GPT CLI Relay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Delegates prompts and local workspace tasks to an isolated unlogged claude-gpt CLI backed by CCR and OpenAI models.",
   "icon": "icon.svg",
   "engines": {
