@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install gpt-relay plugin files into ~/.claude-cage/plugins/gpt-relay."""
+"""Install Cellmate plugin files into ~/.claude-cage/plugins/cellmate."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import pathlib
 import shutil
 
 ROOT = pathlib.Path(__file__).resolve().parent
-TARGET = pathlib.Path.home() / ".claude-cage" / "plugins" / "gpt-relay"
-FILES = ("plugin.json", "icon.svg", "server.py")
+TARGET = pathlib.Path.home() / ".claude-cage" / "plugins" / "cellmate"
+FILES = ("plugin.json", "i18n.json", "icon.svg", "LICENSE", "README.md", "server.py")
 
 
 def main() -> int:

@@ -1,0 +1,62 @@
+{
+  "zh-CN": {
+    "displayName": "狱友",
+    "description": "轻量 CLI 模型协作搭子。支持调用 OpenAI（适合消耗 GPT Pro 赠金 API Key）、Anthropic、Gemini、DeepSeek、OpenRouter、本地 Ollama 或本地网关，可自选模型与推理强度。"
+  },
+  "zh-TW": {
+    "displayName": "獄友",
+    "description": "輕量 CLI 模型協作搭檔。支援呼叫 OpenAI（適合消耗 GPT Pro 贈金 API Key）、Anthropic、Gemini、DeepSeek、OpenRouter、本機 Ollama 或本機閘道，可自選模型與推理強度。"
+  },
+  "ru": {
+    "displayName": "Cellmate",
+    "description": "Лёгкий CLI-помощник для вызова моделей OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, локальной Ollama или локальных шлюзов с выбором модели и уровня рассуждений."
+  },
+  "ar": {
+    "displayName": "Cellmate",
+    "description": "وسيط CLI خفيف لاستدعاء نماذج OpenAI وAnthropic وGemini وDeepSeek وOpenRouter وOllama المحلي أو البوابات المحلية مع اختيار النموذج ومستوى التفكير."
+  },
+  "fa": {
+    "displayName": "Cellmate",
+    "description": "واسط سبک CLI برای فراخوانی مدل‌های OpenAI، Anthropic، Gemini، DeepSeek، OpenRouter، Ollama محلی یا درگاه‌های محلی با انتخاب مدل و میزان استدلال."
+  },
+  "ko": {
+    "displayName": "Cellmate",
+    "description": "OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, 로컬 Ollama 및 로컬 게이트웨이 모델을 가벼운 CLI로 호출하고 모델과 추론 강도를 선택할 수 있는 릴레이입니다."
+  },
+  "es": {
+    "displayName": "Cellmate",
+    "description": "Relé CLI ligero para invocar modelos de OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama local o pasarelas locales con selección de modelo y esfuerzo de razonamiento."
+  },
+  "my": {
+    "displayName": "Cellmate",
+    "description": "OpenAI၊ Anthropic၊ Gemini၊ DeepSeek၊ OpenRouter၊ စက်တွင်း Ollama သို့မဟုတ် ဒေသတွင်း gateway မော်ဒယ်များကို ပေါ့ပါးသော CLI ဖြင့် မော်ဒယ်နှင့် စဉ်းစားအား ရွေးချယ်ခေါ်ဆိုနိုင်သည်။"
+  },
+  "be": {
+    "displayName": "Cellmate",
+    "description": "Лёгкі CLI-пасярэднік для выкліку мадэляў OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, лакальнай Ollama або лакальных шлюзаў з выбарам мадэлі і ўзроўню разважанняў."
+  },
+  "ps": {
+    "displayName": "Cellmate",
+    "description": "د OpenAI، Anthropic، Gemini، DeepSeek، OpenRouter، ځايي Ollama يا محلي ګېټ وې موډلونو د غږولو لپاره سپک CLI منځګړی چې د موډل او فکر کچې ټاکنه لري."
+  },
+  "prs": {
+    "displayName": "Cellmate",
+    "description": "رابط سبک CLI برای فراخوانی مدل‌های OpenAI، Anthropic، Gemini، DeepSeek، OpenRouter، Ollama محلی یا دروازه‌های محلی با امکان انتخاب مدل و سطح استدلال."
+  },
+  "am": {
+    "displayName": "Cellmate",
+    "description": "OpenAI፣ Anthropic፣ Gemini፣ DeepSeek፣ OpenRouter፣ የአካባቢ Ollama ወይም የአካባቢ መግቢያ ሞዴሎችን በቀላል CLI ሞዴልና የማሰብ ደረጃ በመምረጥ ለመጥራት የሚያገለግል።"
+  },
+  "so": {
+    "displayName": "Cellmate",
+    "description": "Isku-xire CLI oo fudud oo loogu yeero moodallada OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama maxalliga ah ama marin-galeennada maxalliga ah iyadoo la dooranayo moodalka iyo heerka fikirka."
+  },
+  "ti": {
+    "displayName": "Cellmate",
+    "description": "ሞዴላት OpenAI፣ Anthropic፣ Gemini፣ DeepSeek፣ OpenRouter፣ ከባብያዊ Ollama ወይ ከባብያዊ ጌትዌይ ብቀሊል CLI ሞዴልን ደረጃ ሓሳብን መሪጽካ ንምጽዋዕ ዝሕግዝ።"
+  },
+  "fr": {
+    "displayName": "Cellmate",
+    "description": "Relais CLI léger pour appeler des modèles OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama local ou des passerelles locales avec choix du modèle et du niveau de raisonnement."
+  }
+}
