@@ -1,6 +1,6 @@
-# Cellmate（狱友）
+# Claude Cage Cellmate（狱友）
 
-一个运行在环境内（`kind: "guest"`）的轻量 CLI 模型协作 MCP 插件，让 Claude Code / Claude Desktop 可以按需摇来外部或本地大模型充当「狱友」，协同完成代码审查、第二意见、并行推理或长上下文分析任务。
+一个为 **[Claude Cage](https://github.com/Lee-xeo/Claude-Cage)** 开发的 Guest MCP 插件（插件市场 ID：`cellmate`，显示名：**狱友 / Cellmate**），运行在环境内（`kind: "guest"`），让 Claude Code / Claude Desktop 可以按需摇来外部或本地大模型充当「狱友」，协同完成代码审查、第二意见、并行推理或长上下文分析任务。
 
 > **开发初衷与适用场景**：
 > - 最初用于**消耗 GPT Pro 订阅每月赠送的 OpenAI API Key 额度**，避免额外赠送额度白白过期；
