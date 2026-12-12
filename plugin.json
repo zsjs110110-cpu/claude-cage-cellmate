@@ -1,0 +1,27 @@
+{
+  "name": "gpt-relay",
+  "displayName": "GPT CLI Relay",
+  "version": "0.2.0",
+  "description": "Delegates prompts and local workspace tasks to an isolated unlogged claude-gpt CLI backed by CCR and OpenAI models.",
+  "icon": "icon.svg",
+  "engines": {
+    "cage": ">=0.2.0"
+  },
+  "kind": "guest",
+  "permissions": [],
+  "categories": [
+    "developer"
+  ],
+  "contributes": {
+    "mcpServers": [
+      {
+        "id": "gpt",
+        "command": [
+          "python3",
+          "-u",
+          "server.py"
+        ]
+      }
+    ]
+  }
+}

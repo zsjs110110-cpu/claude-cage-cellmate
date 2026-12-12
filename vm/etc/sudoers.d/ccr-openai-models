@@ -1,0 +1,1 @@
+sam36 ALL=(root) NOPASSWD: /usr/local/sbin/ccr-openai-models

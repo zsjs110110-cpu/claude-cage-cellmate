@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export HOME="${CLAUDE_GPT_HOME:-$HOME/.claude-gpt-home}"
+mkdir -p "$HOME"
+chmod 700 "$HOME" || true
+unset ANTHROPIC_API_KEY
+export ANTHROPIC_BASE_URL="http://127.0.0.1:3456"
+export ANTHROPIC_AUTH_TOKEN="$(tr -d '\r\n' < /etc/cage-ccr/client.token)"
+if [ -n "${CLAUDE_GPT_MODEL:-}" ]; then
+  export ANTHROPIC_MODEL="$CLAUDE_GPT_MODEL"
+else
+  unset ANTHROPIC_MODEL
+fi
+export ANTHROPIC_DEFAULT_OPUS_MODEL="openai/gpt-6.2-sol"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="openai/gpt-6.2-sol"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="openai/gpt-6-luna"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+exec "/home/sam36/.local/bin/claude" "$@"

@@ -1,0 +1,20 @@
+[Unit]
+Description=Claude Code Router (OpenAI Responses Gateway for Cage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cage-ccr
+Group=cage-ccr
+WorkingDirectory=/var/lib/cage-ccr
+Environment=HOME=/var/lib/cage-ccr
+Environment=CCR_INTERNAL_HOME_DIR=/var/lib/cage-ccr
+Environment=NODE_ENV=production
+EnvironmentFile=-/etc/claude-cage/environment
+ExecStart=/usr/bin/node /opt/cage-ccr/node_modules/@musistudio/claude-code-router/dist/main/cli.js serve --no-open --host 127.0.0.1 --port 3458 --gateway
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Fetch live OpenAI /v1/models using key from CCR sqlite without exposing secrets, and optionally sync CCR."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import subprocess
+
+DB_PATH = "/var/lib/cage-ccr/.claude-code-router/config.sqlite"
+SERVICE_NAME = "cage-ccr-openai.service"
+
+EXCLUDE_SUBSTRS = (
+    "embedding", "whisper", "tts", "dall-e", "moderation",
+    "transcribe", "realtime", "audio", "sora", "babbage", "davinci",
+    "chatgpt-image", "-image", "codex-mini-latest"
+)
+
+
+def is_text_model(mid: str) -> bool:
+    low = mid.lower()
+    if any(x in low for x in EXCLUDE_SUBSTRS):
+        return False
+    return bool(re.match(r"^(gpt-(?:[5-9]|\d{2,})|o[3-9])(?:[.-]|$)", low))
+
+
+def is_gpt6_or_newer(mid: str) -> bool:
+    low = mid.lower()
+    if any(x in low for x in EXCLUDE_SUBSTRS):
+        return False
+    return bool(re.match(r"^gpt-(?:[6-9]|\d{2,})(?:[.-]|$)", low))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--family", choices=["gpt6", "all"], default="gpt6")
+    ap.add_argument("--sync", action="store_true")
+    args = ap.parse_args()
+
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    row = conn.execute("SELECT value_json FROM app_config WHERE key='default'").fetchone()
+    if not row:
+        conn.close()
+        print(json.dumps({"ok": False, "error": "CCR config row not found"}))
+        return 1
+    cfg = json.loads(row[0])
+    providers = cfg.get("Providers") or []
+    if not providers:
+        conn.close()
+        print(json.dumps({"ok": False, "error": "No provider configured"}))
+        return 1
+    p0 = providers[0]
+    api_key = (p0.get("api_key") or "").strip()
+    if not api_key:
+        conn.close()
+        print(json.dumps({"ok": False, "error": "Provider API key is empty"}))
+        return 1
+    base_url = (p0.get("api_base_url") or "https://api.openai.com/v1").rstrip("/")
+    existing_models = list(p0.get("models") or [])
+
+    safe_key = api_key.replace("\\", "\\\\").replace('"', '\\"')
+    curl_cfg = f'header = "Authorization: Bearer {safe_key}"\n'
+    proc = subprocess.run(
+        ["curl", "-sS", "-K", "-", "-w", "\n%{http_code}", f"{base_url}/models"],
+        input=curl_cfg,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        conn.close()
+        print(json.dumps({"ok": False, "error": proc.stderr.strip() or f"curl exit {proc.returncode}"}))
+        return 1
+
+    parts = proc.stdout.rsplit("\n", 1)
+    body_str = parts[0] if len(parts) == 2 else proc.stdout
+    http_code = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0
+    if http_code != 200:
+        conn.close()
+        print(json.dumps({"ok": False, "upstream_http": http_code, "error": body_str[:400]}))
+        return 1
+
+    data = json.loads(body_str).get("data") or []
+    all_ids = sorted({m.get("id", "") for m in data if isinstance(m, dict) and m.get("id")})
+    gpt6_models = sorted([m for m in all_ids if is_gpt6_or_newer(m)], reverse=True)
+    if "gpt-6.2-sol" in gpt6_models:
+        gpt6_models.remove("gpt-6.2-sol")
+        gpt6_models.insert(0, "gpt-6.2-sol")
+    other_models = [m for m in all_ids if is_text_model(m) and not is_gpt6_or_newer(m)]
+
+    target_models = gpt6_models if args.family == "gpt6" else (gpt6_models + other_models)
+    newly_added = [m for m in target_models if m not in existing_models]
+    restarted = False
+
+    if args.sync and target_models and set(target_models) != set(existing_models):
+        p0["models"] = target_models
+        conn.execute(
+            "UPDATE app_config SET value_json=?, updated_at=datetime('now') WHERE key='default'",
+            (json.dumps(cfg),),
+        )
+        conn.commit()
+        subprocess.run(["systemctl", "restart", SERVICE_NAME], check=True, timeout=20)
+        restarted = True
+        existing_models = target_models
+
+    conn.close()
+    print(json.dumps({
+        "ok": True,
+        "upstream_http": http_code,
+        "family": args.family,
+        "total_upstream_models": len(all_ids),
+        "gpt6_models": gpt6_models,
+        "other_text_models": other_models if args.family == "all" else [],
+        "ccr_models": existing_models,
+        "newly_added": newly_added,
+        "restarted_gateway": restarted,
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0F172A"/>
+  <rect x="1" y="1" width="62" height="62" rx="13" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Claude Pixel Crab (Clawd-style) -->
+  <g shape-rendering="crispEdges">
+    <!-- Top shell highlight -->
+    <rect x="16" y="27" width="18" height="3" fill="#E68B6C"/>
+    <!-- Main body -->
+    <rect x="13" y="30" width="24" height="12" fill="#D97757"/>
+    <!-- Lower belly shadow -->
+    <rect x="16" y="42" width="18" height="3" fill="#B85A3B"/>
+
+    <!-- Left arm & small pincer -->
+    <rect x="10" y="33" width="3" height="6" fill="#D97757"/>
+    <rect x="7" y="29" width="3" height="7" fill="#E68B6C"/>
+    <rect x="10" y="29" width="2" height="2" fill="#E68B6C"/>
+
+    <!-- Right raised arm cradling the Codex emblem -->
+    <rect x="37" y="31" width="3" height="6" fill="#D97757"/>
+    <rect x="40" y="26" width="3" height="8" fill="#E68B6C"/>
+    <rect x="35" y="22" width="3" height="4" fill="#E68B6C"/>
+    <rect x="43" y="26" width="4" height="3" fill="#E68B6C"/>
+
+    <!-- Four pixel legs -->
+    <rect x="14" y="45" width="3" height="6" fill="#B85A3B"/>
+    <rect x="20" y="45" width="3" height="6" fill="#B85A3B"/>
+    <rect x="27" y="45" width="3" height="6" fill="#B85A3B"/>
+    <rect x="33" y="45" width="3" height="6" fill="#B85A3B"/>
+
+    <!-- Pixel eyes -->
+    <rect x="18" y="33" width="3" height="5" fill="#141210"/>
+    <rect x="29" y="33" width="3" height="5" fill="#141210"/>
+    <rect x="18" y="33" width="1" height="1" fill="#FFF7ED"/>
+    <rect x="29" y="33" width="1" height="1" fill="#FFF7ED"/>
+  </g>
+
+  <!-- Codex / OpenAI 6-petal rosette medallion held in the raised claw -->
+  <g transform="translate(46 18)">
+    <circle r="12" fill="#064E3B" stroke="#10A37F" stroke-width="1.6"/>
+    <g stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(0)"/>
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(60)"/>
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(120)"/>
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(180)"/>
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(240)"/>
+      <rect x="-2.2" y="-7.6" width="4.4" height="8.2" rx="2.2" transform="rotate(300)"/>
+    </g>
+    <circle r="2.2" fill="#064E3B"/>
+  </g>
+</svg>
