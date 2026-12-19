@@ -50,7 +50,7 @@ except Exception:
     pass
 
 if not ids:
-    ids = ["gpt-6.2-sol"]
+    ids = ["gpt-6.3-astra"]
 
 # 256 KiB (262144) + 16384 reserveTokens = 278528 so pi auto-compacts at 256k tokens
 model_defs = [

@@ -26,7 +26,7 @@
 - **API Protocol** (`CELLMATE_PROTOCOL`)：`auto` / `openai-responses` / `openai-completions` / `anthropic-messages` / `google-generative-ai` / `local-gateway`
 - **API Base URL** (`CELLMATE_BASE_URL`)：如 `https://api.openai.com/v1`、`https://api.deepseek.com/v1`、`https://openrouter.ai/api/v1`、`http://127.0.0.1:11434/v1`
 - **API Key / Token** (`CELLMATE_API_KEY`)：加密保存的密钥；本地无鉴权服务（如 Ollama）可留空
-- **Default Model** (`CELLMATE_DEFAULT_MODEL`)：未显式指定 `model` 时使用的默认模型，如 `gpt-6.2-sol`、`gpt-5.4`、`deepseek-reasoner`、`gemini-2.5-pro`
+- **Default Model** (`CELLMATE_DEFAULT_MODEL`)：未显式指定 `model` 时使用的默认模型，如 `gpt-6.3-astra`、`gpt-5.4`、`deepseek-reasoner`、`gemini-2.5-pro`
 - **Default Thinking Effort** (`CELLMATE_DEFAULT_EFFORT`)：`off` / `minimal` / `low` / `medium` / `high` / `xhigh`
 - **Default CLI Backend** (`CELLMATE_CLI_BACKEND`)：`pi`（默认，极简提示词、跨厂商通吃）或 `claude`
 - **Custom Model IDs** (`CELLMATE_CUSTOM_MODELS`)：可选，逗号分隔的模型 ID，用于未开放 `/models` 接口的上游

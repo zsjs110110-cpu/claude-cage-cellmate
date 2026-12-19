@@ -89,8 +89,8 @@ def _default_backend() -> str:
 
 
 def _default_effort() -> str:
-    raw = os.environ.get("CELLMATE_DEFAULT_EFFORT", "high").strip().lower()
-    return raw if raw in ALLOWED_EFFORTS else "high"
+    raw = os.environ.get("CELLMATE_DEFAULT_EFFORT", "medium").strip().lower()
+    return raw if raw in ALLOWED_EFFORTS else "medium"
 
 
 TOOLS = [
@@ -123,7 +123,7 @@ TOOLS = [
                     "type": "string",
                     "enum": list(ALLOWED_EFFORTS),
                     "description": (
-                        "Reasoning effort / thinking level (defaults to plugin setting, usually high; "
+                        "Reasoning effort / thinking level (defaults to plugin setting, usually medium; "
                         "pi supports off/minimal/low/medium/high/xhigh)."
                     ),
                 },
@@ -314,7 +314,7 @@ def _resolve_runtime_config() -> tuple[RuntimeConfig, str | None]:
         raw_proto = "auto"
 
     if raw_proto == "local-gateway":
-        default_model = env_default_model or "gpt-6.2-sol"
+        default_model = env_default_model or "gpt-6.3-astra"
         cfg = RuntimeConfig(
             mode="local_gateway" if has_local else "unconfigured",
             protocol="local-gateway",
@@ -354,7 +354,7 @@ def _resolve_runtime_config() -> tuple[RuntimeConfig, str | None]:
                 protocol="local-gateway",
                 base_url="http://127.0.0.1:3456/v1",
                 api_key="",
-                default_model=env_default_model or "gpt-6.2-sol",
+                default_model=env_default_model or "gpt-6.3-astra",
                 custom_models=custom_models,
                 has_local_gateway=True,
             ),
@@ -392,7 +392,7 @@ def _find_claude_binary(mode: str) -> str | None:
 
 
 def _upstream_headers(protocol: str, api_key: str) -> dict[str, str]:
-    headers = {"Accept": "application/json", "User-Agent": "cellmate-mcp/0.4.0"}
+    headers = {"Accept": "application/json", "User-Agent": "cellmate-mcp/0.4.1"}
     if not api_key:
         return headers
     if protocol == "anthropic-messages":
@@ -1373,7 +1373,7 @@ def _dispatch_message(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "cellmate", "version": "0.4.0"},
+                    "serverInfo": {"name": "cellmate", "version": "0.4.1"},
                 },
             }
         )

@@ -1,7 +1,7 @@
 {
   "name": "cellmate",
   "displayName": "Cellmate",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Lightweight CLI model relay supporting OpenAI, Anthropic, Gemini, OpenAI-compatible APIs, local Ollama, and local gateways with selectable models and reasoning effort.",
   "icon": "icon.svg",
   "engines": {
@@ -60,7 +60,7 @@
       {
         "id": "default-model",
         "title": "Default Model",
-        "description": "Fallback model ID when a tool call omits model (for example gpt-6.2-sol, gpt-5.4, deepseek-reasoner, or gemini-2.5-pro).",
+        "description": "Fallback model ID when a tool call omits model (for example gpt-6.3-astra, gpt-5.4, deepseek-reasoner, or gemini-2.5-pro).",
         "type": "string",
         "env": "CELLMATE_DEFAULT_MODEL"
       },
@@ -78,7 +78,7 @@
           "high",
           "xhigh"
         ],
-        "default": "high"
+        "default": "medium"
       },
       {
         "id": "cli-backend",

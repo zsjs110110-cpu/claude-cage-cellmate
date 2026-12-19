@@ -85,9 +85,9 @@ def main() -> int:
     data = json.loads(body_str).get("data") or []
     all_ids = sorted({m.get("id", "") for m in data if isinstance(m, dict) and m.get("id")})
     gpt6_models = sorted([m for m in all_ids if is_gpt6_or_newer(m)], reverse=True)
-    if "gpt-6.2-sol" in gpt6_models:
-        gpt6_models.remove("gpt-6.2-sol")
-        gpt6_models.insert(0, "gpt-6.2-sol")
+    if "gpt-6.3-astra" in gpt6_models:
+        gpt6_models.remove("gpt-6.3-astra")
+        gpt6_models.insert(0, "gpt-6.3-astra")
     other_models = [m for m in all_ids if is_text_model(m) and not is_gpt6_or_newer(m)]
 
     target_models = gpt6_models if args.family == "gpt6" else (gpt6_models + other_models)
