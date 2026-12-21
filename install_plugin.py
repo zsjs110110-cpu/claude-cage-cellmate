@@ -8,7 +8,7 @@ import shutil
 
 ROOT = pathlib.Path(__file__).resolve().parent
 TARGET = pathlib.Path.home() / ".claude-cage" / "plugins" / "cellmate"
-FILES = ("plugin.json", "i18n.json", "icon.svg", "LICENSE", "README.md", "server.py")
+FILES = ("plugin.json", "source.json", "i18n.json", "icon.svg", "LICENSE", "README.md", "server.py")
 
 
 def main() -> int:

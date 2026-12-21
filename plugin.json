@@ -1,7 +1,7 @@
 {
   "name": "cellmate",
   "displayName": "Cellmate",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Lightweight CLI model relay supporting OpenAI, Anthropic, Gemini, OpenAI-compatible APIs, local Ollama, and local gateways with selectable models and reasoning effort.",
   "icon": "icon.svg",
   "engines": {
@@ -9,6 +9,8 @@
   },
   "kind": "guest",
   "permissions": [
+    "files",
+    "commands",
     "network"
   ],
   "categories": [
@@ -30,7 +32,7 @@
       {
         "id": "protocol",
         "title": "API Protocol",
-        "description": "Upstream API protocol for direct calls. Auto selects OpenAI or compatible settings when configured, or falls back to a local gateway if available.",
+        "description": "Upstream API protocol for direct calls. Auto selects OpenAI/compatible settings when configured, or falls back to an installed local gateway.",
         "type": "choice",
         "env": "CELLMATE_PROTOCOL",
         "choices": [
@@ -46,7 +48,7 @@
       {
         "id": "base-url",
         "title": "API Base URL",
-        "description": "Endpoint base URL (for example https://api.openai.com/v1, https://api.deepseek.com/v1, https://openrouter.ai/api/v1, or http://127.0.0.1:11434/v1).",
+        "description": "Endpoint base URL without query string or credentials (for example https://api.openai.com/v1, https://api.deepseek.com/v1, https://openrouter.ai/api/v1, or http://127.0.0.1:11434/v1).",
         "type": "string",
         "env": "CELLMATE_BASE_URL"
       },
@@ -60,7 +62,7 @@
       {
         "id": "default-model",
         "title": "Default Model",
-        "description": "Fallback model ID when a tool call omits model (for example gpt-6.3-astra, gpt-5.4, deepseek-reasoner, or gemini-2.5-pro).",
+        "description": "Optional fallback model ID when a tool call omits model (leave blank in direct mode to choose per call, or set your own default such as gpt-6.3-astra, gpt-5.4, deepseek-reasoner, or gemini-2.5-pro).",
         "type": "string",
         "env": "CELLMATE_DEFAULT_MODEL"
       },

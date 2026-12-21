@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline validation and MCP tests for Cellmate."""
+"""Offline security, protocol, and regression tests for Cellmate."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -48,39 +50,63 @@ def assert_no_reserved(where: str, text: str) -> None:
             raise AssertionError(f"{where} contains reserved word {word!r}: {text!r}")
 
 
-class _MockUpstreamHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path.startswith("/v1/models") or self.path.startswith("/models"):
-            body = json.dumps(
-                {
-                    "data": [
-                        {"id": "gpt-6.2-sol"},
-                        {"id": "deepseek/deepseek-reasoner"},
-                    ]
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+def _make_handler(models_body: bytes, redirect_to: str | None = None, seen_headers: list[dict[str, str]] | None = None):
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if seen_headers is not None:
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+            if redirect_to:
+                self.send_response(302)
+                self.send_header("Location", redirect_to)
+                self.end_headers()
+                return
+            if self.path.startswith("/v1/models") or self.path.startswith("/models"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(models_body)))
+                self.end_headers()
+                self.wfile.write(models_body)
+                return
+            self.send_response(404)
             self.end_headers()
-            self.wfile.write(body)
-            return
-        self.send_response(404)
-        self.end_headers()
 
-    def log_message(self, format: str, *args: object) -> None:
-        return
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    return _Handler
+
+
+def _start_server(handler_cls: type[BaseHTTPRequestHandler]) -> tuple[HTTPServer, int]:
+    httpd = HTTPServer(("127.0.0.1", 0), handler_cls)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, port
+
+
+def _stop_server(httpd: HTTPServer) -> None:
+    httpd.shutdown()
+    httpd.server_close()
 
 
 class CellmateTests(unittest.TestCase):
-    def test_manifest_i18n_and_tools_have_no_reserved_words(self) -> None:
+    def test_manifest_source_i18n_and_tools_compliance(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "cellmate")
+        self.assertEqual(manifest["version"], server.VERSION)
         self.assertEqual(manifest["kind"], "guest")
+        self.assertEqual(manifest["permissions"], ["files", "commands", "network"])
+        settings_by_id = {s["id"]: s for s in manifest["contributes"]["settings"]}
+        self.assertNotIn("default", settings_by_id["default-model"])
+        self.assertIn("local-gateway", settings_by_id["protocol"]["choices"])
+
         shown = [manifest["name"], manifest["displayName"], manifest["description"]]
         for st in manifest["contributes"]["settings"]:
             shown.extend([st["title"], st["description"]])
         assert_no_reserved("plugin.json", json.dumps(shown, ensure_ascii=False))
+
+        source = json.loads((ROOT / "source.json").read_text(encoding="utf-8"))
+        self.assertEqual(source["license"], "MIT")
+        self.assertTrue((ROOT / "LICENSE").is_file())
 
         i18n = json.loads((ROOT / "i18n.json").read_text(encoding="utf-8"))
         self.assertEqual(set(REQUIRED_LOCALES) - set(i18n), set())
@@ -91,160 +117,208 @@ class CellmateTests(unittest.TestCase):
 
         assert_no_reserved("server.TOOLS", json.dumps(server.TOOLS, ensure_ascii=False))
 
-    def test_protocol_and_url_resolution(self) -> None:
+    def test_url_protocol_model_and_redaction(self) -> None:
+        url, err = server._normalize_base_url("anthropic-messages", "https://api.anthropic.com/v1/")
+        self.assertIsNone(err)
+        self.assertEqual(url, "https://api.anthropic.com")
+        self.assertEqual(server._infer_direct_protocol("https://proxy.example.com/anthropic-style/v1"), "openai-completions")
+        self.assertEqual(server._infer_direct_protocol("https://api.anthropic.com"), "anthropic-messages")
+        self.assertEqual(server._infer_direct_protocol("https://generativelanguage.googleapis.com/v1beta"), "google-generative-ai")
+        self.assertEqual(server._infer_direct_protocol("https://api.openai.com/v1"), "openai-responses")
+
+        for bad in (
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?key=sk-secret123456",
+            "https://api.openai.com/v1#frag",
+            "ftp://api.openai.com/v1",
+            "https://api.openai.com:notaport/v1",
+        ):
+            _, bad_err = server._normalize_base_url("openai-completions", bad)
+            self.assertIsNotNone(bad_err, f"expected error for {bad}")
+
+        self.assertEqual(server._redact_url("https://user:pass@example.com:8443/v1?key=abc#x"), "https://example.com:8443/v1")
+
+        secret = "sk-proj-supersecretvalue12345"
+        redacted = server._redact_secrets(f"Authorization: Bearer {secret} err={secret}", (secret,))
+        self.assertNotIn(secret, redacted)
+
+        # OpenRouter provider/model prefix must NOT be stripped.
+        mid, merr = server._validate_model_id("openai/gpt-4o", "")
+        self.assertIsNone(merr)
+        self.assertEqual(mid, "openai/gpt-4o")
+        # Blank default model produces a clear error instead of guessing a model.
+        blank, berr = server._validate_model_id(None, "")
+        self.assertIsNone(blank)
+        self.assertIn("no model specified", berr or "")
+        # Invalid traversal model rejected.
+        bad_mid, bad_merr = server._validate_model_id("../etc/passwd", "")
+        self.assertIsNone(bad_mid)
+        self.assertIsNotNone(bad_merr)
+
+    def test_cross_origin_redirect_blocked_and_size_capped(self) -> None:
+        target_headers: list[dict[str, str]] = []
+        target_srv, target_port = _start_server(
+            _make_handler(json.dumps({"data": [{"id": "leaked"}]}).encode(), seen_headers=target_headers)
+        )
+        src_srv, src_port = _start_server(
+            _make_handler(b"", redirect_to=f"http://127.0.0.1:{target_port}/v1/models")
+        )
+        big_srv, big_port = _start_server(_make_handler(b"x" * (server.MAX_MODELS_RESPONSE_BYTES + 128)))
+        try:
+            cfg = server.RuntimeConfig("direct", "openai-completions", f"http://127.0.0.1:{src_port}/v1", "sk-topsecret-123456", "", [])
+            models, err = server._fetch_direct_models(cfg)
+            self.assertEqual(models, [])
+            self.assertIn("Cross-origin redirect", err or "")
+            self.assertEqual(target_headers, [])
+
+            big_cfg = server.RuntimeConfig("direct", "openai-completions", f"http://127.0.0.1:{big_port}/v1", "", "", [])
+            models, err = server._fetch_direct_models(big_cfg)
+            self.assertEqual(models, [])
+            self.assertIn("exceeded", err or "")
+        finally:
+            _stop_server(src_srv)
+            _stop_server(target_srv)
+            _stop_server(big_srv)
+
+    def test_tool_allowlist_workdir_and_permission_mode_validation(self) -> None:
         old = os.environ.copy()
         try:
             for k in list(os.environ):
                 if k.startswith("CELLMATE_"):
                     os.environ.pop(k, None)
+            os.environ["CELLMATE_PROTOCOL"] = "openai-completions"
+            os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+            os.environ["CELLMATE_DEFAULT_MODEL"] = "test-model"
 
-            os.environ["CELLMATE_PROTOCOL"] = "auto"
-            os.environ["CELLMATE_BASE_URL"] = "https://api.anthropic.com/v1/"
-            os.environ["CELLMATE_API_KEY"] = "sk-ant-test"
-            cfg, err = server._resolve_runtime_config()
-            self.assertIsNone(err)
-            self.assertEqual(cfg.mode, "direct_settings")
-            self.assertEqual(cfg.protocol, "anthropic-messages")
-            self.assertEqual(cfg.base_url, "https://api.anthropic.com")
+            for bad_args in (
+                {"prompt": "hi", "tools": None},
+                {"prompt": "hi", "tools": "read,unknown_tool"},
+                {"prompt": "hi", "tools": "--exec"},
+                {"prompt": "hi", "tools": ["read"]},
+                {"prompt": "hi", "permission_mode": "bypassPermissions"},
+                {"prompt": "hi", "permission_mode": None},
+                {"prompt": "hi", "workdir": "/nonexistent/cellmate-missing-dir-12345"},
+                {"prompt": "hi", "backend": 123},
+                {"prompt": "hi", "effort": ["low"]},
+                {"prompt": "hi", "wait_sec": True},
+                {"prompt": "hi", "timeout_sec": 5},
+                {"prompt": "hi", "backend": "claude", "tools": "", "allowed_tools": "Read"},
+            ):
+                res = server._handle_ask(bad_args)
+                self.assertTrue(res["isError"], f"expected error for {bad_args}, got {res}")
 
-            os.environ["CELLMATE_BASE_URL"] = "https://openrouter.ai/api/v1"
-            os.environ["CELLMATE_API_KEY"] = "sk-or-test"
-            cfg, err = server._resolve_runtime_config()
-            self.assertIsNone(err)
-            self.assertEqual(cfg.protocol, "openai-completions")
-            self.assertEqual(cfg.base_url, "https://openrouter.ai/api/v1")
-
-            mid, merr = server._validate_model_id("deepseek/deepseek-reasoner", "gpt-5.4")
-            self.assertIsNone(merr)
-            self.assertEqual(mid, "deepseek/deepseek-reasoner")
-            bad_mid, bad_err = server._validate_model_id("../etc/passwd", "gpt-5.4")
-            self.assertIsNone(bad_mid)
-            self.assertIsNotNone(bad_err)
+            # Directory with +x must not be mistaken for executable binary.
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertFalse(server._is_executable_file(tmp))
         finally:
             os.environ.clear()
             os.environ.update(old)
 
-    def test_mcp_stdio_roundtrip_direct_models_and_ask(self) -> None:
-        httpd = HTTPServer(("127.0.0.1", 0), _MockUpstreamHandler)
-        port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t.start()
+    def test_jsonrpc_error_handling_and_notifications(self) -> None:
+        env = server._build_minimal_env()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(ROOT / "server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        try:
+            lines = [
+                # Notifications without id must emit NO response.
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "method": "unknown/notify", "params": "bad"}),
+                # Malformed request shapes must emit responses and never hang.
+                json.dumps([1, 2, 3]),
+                json.dumps({"jsonrpc": "2.0", "id": True, "method": "ping"}),
+                json.dumps({"jsonrpc": "2.0", "id": [1], "method": "ping"}),
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": "bad"}),
+                json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "cellmate_ask", "arguments": "bad"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "cellmate_health", "arguments": {}}}),
+            ]
+            proc.stdin.write("\n".join(lines) + "\n")
+            proc.stdin.flush()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_pi = pathlib.Path(tmp) / ("mock_pi.py")
-            fake_pi.write_text(
-                (
-                    "import json, os, sys\n"
-                    "assert os.environ.get('CELLMATE_RUNTIME_KEY') == 'sk-mock-secret'\n"
-                    "agent_dir = os.environ['PI_CODING_AGENT_DIR']\n"
-                    "assert os.path.isfile(os.path.join(agent_dir, 'models.json'))\n"
-                    "print(json.dumps({'type': 'session', 'id': 'sess-1'}))\n"
-                    "print(json.dumps({'type': 'turn_start'}))\n"
-                    "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', "
-                    "'usage': {'input': 10, 'output': 4, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 14}, "
-                    "'content': [{'type': 'text', 'text': 'MOCK_CELLMATE_OK'}]}}))\n"
-                    "print(json.dumps({'type': 'agent_end'}))\n"
-                ),
-                encoding="utf-8",
-            )
-            env = os.environ.copy()
-            env["CELLMATE_PROTOCOL"] = "openai-completions"
-            env["CELLMATE_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
-            env["CELLMATE_API_KEY"] = "sk-mock-secret"
-            env["CELLMATE_CUSTOM_MODELS"] = "custom/local-model"
-            env["CELLMATE_PI_BIN"] = sys.executable
+            got = [json.loads(proc.stdout.readline()) for _ in range(6)]
+            ids = [g["id"] for g in got]
+            self.assertEqual(ids.count(None), 3)
+            self.assertIn(10, ids)
+            self.assertIn(11, ids)
+            self.assertIn(12, ids)
+            by_id = {g["id"]: g for g in got if g["id"] is not None}
+            self.assertEqual(by_id[10]["error"]["code"], -32602)
+            self.assertTrue(by_id[11]["result"]["isError"])
+            self.assertEqual(by_id[12]["result"]["structuredContent"]["version"], server.VERSION)
+            self.assertIn(by_id[12]["result"]["structuredContent"]["mode"], ("unconfigured", "local_gateway"))
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait(timeout=5)
 
-            # Create wrapper command or test in-process handler if fake_pi isn't directly executable on Windows
-            if os.name != "nt":
-                os.chmod(fake_pi, 0o755)
-            # Test server.py via MCP JSON-RPC for models & health regardless of OS binary shebang
-            proc = subprocess.Popen(
-                [sys.executable, "-u", str(ROOT / "server.py")],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                env=env,
-            )
-            assert proc.stdin and proc.stdout
-            try:
-                reqs = [
-                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "cellmate_models", "arguments": {}}},
-                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "cellmate_health", "arguments": {}}},
-                ]
-                for r in reqs:
-                    proc.stdin.write(json.dumps(r) + "\n")
-                proc.stdin.flush()
-
-                resps = {}
-                for _ in reqs:
-                    line = proc.stdout.readline()
-                    obj = json.loads(line)
-                    resps[obj["id"]] = obj
-
-                self.assertEqual(resps[1]["result"]["serverInfo"]["name"], "cellmate")
-                tool_names = [tool["name"] for tool in resps[2]["result"]["tools"]]
-                self.assertEqual(
-                    tool_names,
-                    ["cellmate_ask", "cellmate_status", "cellmate_cancel", "cellmate_health", "cellmate_models"],
-                )
-                models_res = resps[3]["result"]
-                self.assertFalse(models_res["isError"])
-                models = models_res["structuredContent"]["models"]
-                self.assertIn("gpt-6.2-sol", models)
-                self.assertIn("deepseek/deepseek-reasoner", models)
-                self.assertIn("custom/local-model", models)
-                self.assertNotIn("sk-mock-secret", json.dumps(models_res))
-
-                health_res = resps[4]["result"]
-                self.assertFalse(health_res["isError"])
-                self.assertTrue(health_res["structuredContent"]["api_key_configured"])
-                self.assertNotIn("sk-mock-secret", json.dumps(health_res))
-                assert_no_reserved("health_res", json.dumps(health_res, ensure_ascii=False))
-            finally:
-                proc.stdin.close()
-                proc.stdout.close()
-                proc.stderr.close()
-                proc.wait(timeout=5)
-                httpd.shutdown()
-                httpd.server_close()
-
-    @unittest.skipIf(os.name == "nt", "POSIX executable mock_pi test runs on Linux")
-    def test_mcp_ask_direct_mock_pi_posix(self) -> None:
-        httpd = HTTPServer(("127.0.0.1", 0), _MockUpstreamHandler)
-        port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t.start()
-
+    @unittest.skipIf(os.name == "nt", "POSIX executable mock CLI tests run on Linux")
+    def test_posix_env_isolation_redaction_claude_stdin_and_malformed_jsonl(self) -> None:
+        secret = "sk-proj-mocksecretvalue987654"
+        host_anth = "sk-ant-host-leak-should-never-pass"
         with tempfile.TemporaryDirectory() as tmp:
             fake_pi = pathlib.Path(tmp) / "mock_pi"
             fake_pi.write_text(
                 (
                     "#!/usr/bin/env python3\n"
                     "import json, os, sys\n"
-                    "assert os.environ.get('CELLMATE_RUNTIME_KEY') == 'sk-mock-secret'\n"
+                    "assert 'CELLMATE_API_KEY' not in os.environ\n"
+                    "assert 'OPENAI_API_KEY' not in os.environ\n"
+                    "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
+                    "assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ\n"
+                    f"assert os.environ.get('CELLMATE_RUNTIME_KEY') == {secret!r}\n"
+                    "assert '--' in sys.argv\n"
                     "agent_dir = os.environ['PI_CODING_AGENT_DIR']\n"
                     "models = json.loads(open(os.path.join(agent_dir, 'models.json')).read())\n"
-                    "assert models['providers']['cellmate']['api'] == 'openai-completions'\n"
-                    "assert models['providers']['cellmate']['models'][0]['id'] == 'deepseek/deepseek-reasoner'\n"
-                    "print(json.dumps({'type': 'session', 'id': 'sess-1'}))\n"
+                    "assert models['providers']['cellmate']['models'][0]['id'] == 'openai/gpt-4o'\n"
+                    "print(json.dumps({'type': 'message_end', 'message': 'not-a-dict'}))\n"
+                    "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'usage': {'input': 'bad'}, 'content': 'bad'}}))\n"
                     "print(json.dumps({'type': 'turn_start'}))\n"
+                    f"sys.stderr.write('upstream leak: Bearer {secret}\\n')\n"
                     "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', "
-                    "'usage': {'input': 10, 'output': 4, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 14}, "
-                    "'content': [{'type': 'text', 'text': 'MOCK_CELLMATE_ASK_OK'}]}}))\n"
+                    "'usage': {'input': 7, 'output': 3, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 10}, "
+                    f"'content': [{{'type': 'text', 'text': 'OK echo {secret}'}}]}}}}))\n"
                     "print(json.dumps({'type': 'agent_end'}))\n"
                 ),
                 encoding="utf-8",
             )
+            fake_claude = pathlib.Path(tmp) / "mock_claude"
+            fake_claude.write_text(
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "assert 'CELLMATE_API_KEY' not in os.environ\n"
+                    "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
+                    "assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ\n"
+                    "assert '--allowedTools' not in sys.argv\n"
+                    "prompt = sys.stdin.read()\n"
+                    "assert prompt == '-leading-dash-prompt', repr(prompt)\n"
+                    "assert '-leading-dash-prompt' not in sys.argv\n"
+                    "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'CLAUDE_STDIN_OK'}]}}))\n"
+                    "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'CLAUDE_STDIN_OK'}))\n"
+                ),
+                encoding="utf-8",
+            )
             os.chmod(fake_pi, 0o755)
+            os.chmod(fake_claude, 0o755)
+
             env = os.environ.copy()
             env["CELLMATE_PROTOCOL"] = "openai-completions"
-            env["CELLMATE_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
-            env["CELLMATE_API_KEY"] = "sk-mock-secret"
+            env["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+            env["CELLMATE_API_KEY"] = secret
+            env["OPENAI_API_KEY"] = "sk-host-openai-must-strip"
+            env["ANTHROPIC_API_KEY"] = host_anth
+            env["ANTHROPIC_AUTH_TOKEN"] = "anth-tok-must-strip"
             env["CELLMATE_PI_BIN"] = str(fake_pi)
+            env["CELLMATE_CLAUDE_BIN"] = str(fake_claude)
+
             proc = subprocess.Popen(
                 [sys.executable, "-u", str(ROOT / "server.py")],
                 stdin=subprocess.PIPE,
@@ -256,29 +330,164 @@ class CellmateTests(unittest.TestCase):
             )
             assert proc.stdin and proc.stdout and proc.stderr
             try:
-                req = {
-                    "jsonrpc": "2.0",
-                    "id": 9,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "cellmate_ask",
-                        "arguments": {"prompt": "-dash check", "model": "deepseek/deepseek-reasoner", "wait_sec": 10},
-                    },
-                }
-                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "cellmate_ask",
+                                "arguments": {"prompt": "-dash", "model": "openai/gpt-4o", "wait_sec": 10},
+                            },
+                        }
+                    )
+                    + "\n"
+                )
                 proc.stdin.flush()
-                resp = json.loads(proc.stdout.readline())["result"]
-                self.assertFalse(resp["isError"])
-                self.assertEqual(resp["content"][0]["text"], "MOCK_CELLMATE_ASK_OK")
-                self.assertEqual(resp["structuredContent"]["mode"], "direct_settings")
-                self.assertNotIn("sk-mock-secret", json.dumps(resp))
+                pi_res = json.loads(proc.stdout.readline())["result"]
+                self.assertFalse(pi_res["isError"], pi_res)
+                self.assertNotIn(secret, json.dumps(pi_res))
+                log_path = pi_res["structuredContent"]["log_path"]
+                self.assertIsNotNone(log_path)
+                self.assertEqual(os.stat(log_path).st_mode & 0o777, 0o600)
+                self.assertNotIn(secret, pathlib.Path(log_path).read_text(encoding="utf-8"))
             finally:
                 proc.stdin.close()
                 proc.stdout.close()
                 proc.stderr.close()
                 proc.wait(timeout=5)
-                httpd.shutdown()
-                httpd.server_close()
+            # Log file must be deleted on server shutdown.
+            self.assertFalse(os.path.exists(log_path))
+
+            # Claude direct mode with blank API key must NOT forward host ANTHROPIC_API_KEY.
+            env2 = os.environ.copy()
+            env2["CELLMATE_PROTOCOL"] = "anthropic-messages"
+            env2["CELLMATE_BASE_URL"] = "http://127.0.0.1:9"
+            env2["CELLMATE_API_KEY"] = ""
+            env2["ANTHROPIC_API_KEY"] = host_anth
+            env2["ANTHROPIC_AUTH_TOKEN"] = "anth-tok-must-strip"
+            env2["CELLMATE_CLAUDE_BIN"] = str(fake_claude)
+            proc2 = subprocess.Popen(
+                [sys.executable, "-u", str(ROOT / "server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=env2,
+            )
+            assert proc2.stdin and proc2.stdout and proc2.stderr
+            try:
+                proc2.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "cellmate_ask",
+                                "arguments": {
+                                    "prompt": "-leading-dash-prompt",
+                                    "backend": "claude",
+                                    "model": "claude-sonnet-4-6",
+                                    "tools": "",
+                                    "wait_sec": 10,
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                proc2.stdin.flush()
+                cl_res = json.loads(proc2.stdout.readline())["result"]
+                self.assertFalse(cl_res["isError"], cl_res)
+                self.assertEqual(cl_res["content"][0]["text"], "CLAUDE_STDIN_OK")
+            finally:
+                proc2.stdin.close()
+                proc2.stdout.close()
+                proc2.stderr.close()
+                proc2.wait(timeout=5)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process group cleanup test runs on Linux")
+    def test_posix_shutdown_kills_grandchild_and_cleans_temp_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = pathlib.Path(tmp) / "grandchild.pid"
+            dir_file = pathlib.Path(tmp) / "agent_dir.txt"
+            fake_pi = pathlib.Path(tmp) / "spawn_grandchild"
+            fake_pi.write_text(
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import os, subprocess, sys, time\n"
+                    f"open({str(dir_file)!r}, 'w').write(os.environ['PI_CODING_AGENT_DIR'])\n"
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                    "time.sleep(30)\n"
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(fake_pi, 0o755)
+            env = os.environ.copy()
+            env["CELLMATE_PROTOCOL"] = "openai-completions"
+            env["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+            env["CELLMATE_PI_BIN"] = str(fake_pi)
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(ROOT / "server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "cellmate_ask", "arguments": {"prompt": "hi", "model": "m", "wait_sec": 0}},
+                    }
+                )
+                + "\n"
+            )
+            proc.stdin.flush()
+            res = json.loads(proc.stdout.readline())["result"]
+            self.assertEqual(res["structuredContent"]["status"], "running")
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not pid_file.exists():
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists())
+            gc_pid = int(pid_file.read_text().strip())
+            agent_dir = dir_file.read_text().strip()
+
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait(timeout=8)
+            time.sleep(0.2)
+
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+            self.assertFalse(os.path.exists(agent_dir))
+
+    def test_local_gateway_fail_closed_when_claude_wrapper_missing(self) -> None:
+        old_resolve = server._resolve_runtime_config
+        old_exec = server._is_executable_file
+        try:
+            server._resolve_runtime_config = lambda: (
+                server.RuntimeConfig("local_gateway", "local-gateway", "http://127.0.0.1:3456/v1", "", "gpt-6.3-astra", []),
+                None,
+            )
+            server._is_executable_file = lambda p: p == server._LOCAL_CCR_PI_BIN
+            res = server._handle_ask({"prompt": "hi", "backend": "claude"})
+            self.assertTrue(res["isError"])
+            self.assertIn("local gateway claude wrapper is missing", res["content"][0]["text"])
+        finally:
+            server._resolve_runtime_config = old_resolve
+            server._is_executable_file = old_exec
 
 
 if __name__ == "__main__":
