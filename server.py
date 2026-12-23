@@ -21,7 +21,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PINNED_PI_PKG = "@mariozechner/pi-coding-agent@0.73.1"
 
@@ -123,11 +123,12 @@ MAX_ASSISTANT_TEXT_CHARS = 512_000
 MAX_REDIRECTS = 3
 
 _SECRET_PATTERNS = (
+    (re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]:[REDACTED]@"),
     (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"',;]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"(?i)((?:x-api-key|x-goog-api-key|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*[\"']?)[^\s\"',;&]+"
+            r"(?i)([\"']?(?:x-api-key|x-goog-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|authorization)[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)[^\s\"',;&}]+"
         ),
         r"\1[REDACTED]",
     ),
@@ -139,7 +140,6 @@ _SECRET_PATTERNS = (
 WRITE_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
 LOG_DIR_LOCK = threading.Lock()
-SHUTDOWN_LOCK = threading.Lock()
 
 JOBS: dict[str, "CellmateJob"] = {}
 REQUEST_TO_JOB: dict[Any, str] = {}
@@ -443,6 +443,14 @@ def _default_effort() -> str:
     return raw if raw in ALLOWED_EFFORTS else "medium"
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def _normalize_base_url(protocol: str, raw_url: str) -> tuple[str, str | None]:
     defaults = {
         "openai-responses": "https://api.openai.com/v1",
@@ -463,8 +471,8 @@ def _normalize_base_url(protocol: str, raw_url: str) -> tuple[str, str | None]:
         return "", "API Base URL must start with https:// or http:// and include a valid host."
     if parsed.username is not None or parsed.password is not None:
         return "", "API Base URL must not embed credentials; use the API Key setting instead."
-    if parsed.query or parsed.fragment:
-        return "", "API Base URL must not include a query string or fragment; use the API Key setting instead."
+    if parsed.params or parsed.query or parsed.fragment:
+        return "", "API Base URL must not include path parameters, query strings, or fragments; use the API Key setting instead."
     try:
         _ = parsed.port
     except ValueError:
@@ -588,8 +596,10 @@ def _build_minimal_env() -> dict[str, str]:
 
 def _find_pi_command() -> tuple[list[str] | None, str]:
     custom = os.environ.get("CELLMATE_PI_BIN", "").strip()
-    if custom and _is_executable_file(custom):
-        return [custom], custom
+    if custom:
+        if _is_executable_file(custom):
+            return [custom], custom
+        return None, f"invalid CELLMATE_PI_BIN: {custom}"
     if _is_executable_file(_SYS_PI_BIN):
         return [_SYS_PI_BIN], _SYS_PI_BIN
     which_pi = shutil.which("pi")
@@ -601,12 +611,16 @@ def _find_pi_command() -> tuple[list[str] | None, str]:
     return None, "missing"
 
 
-def _find_claude_binary() -> str | None:
+def _find_claude_binary() -> tuple[str | None, str | None]:
     custom = os.environ.get("CELLMATE_CLAUDE_BIN", "").strip()
-    if custom and _is_executable_file(custom):
-        return custom
+    if custom:
+        if _is_executable_file(custom):
+            return custom, None
+        return None, f"Error: configured CELLMATE_CLAUDE_BIN is not an executable file: {custom}"
     found = shutil.which("claude")
-    return found if (found and _is_executable_file(found)) else None
+    if found and _is_executable_file(found):
+        return found, None
+    return None, "Error: claude CLI was not found."
 
 
 def _upstream_headers(protocol: str, api_key: str) -> dict[str, str]:
@@ -928,11 +942,15 @@ class CellmateJob:
             if self.cancel_requested:
                 self.status = "cancelled"
                 self.finished_at = time.time()
-                self._close_log_locked()
-                self._cleanup_temp()
-                self._unregister_request()
-                self.done_event.set()
-                return
+                early_cancelled = True
+            else:
+                early_cancelled = False
+        if early_cancelled:
+            self.cleanup_log()
+            self._cleanup_temp()
+            self._unregister_request()
+            self.done_event.set()
+            return
 
         stdin_mode = subprocess.PIPE if self.stdin_payload is not None else subprocess.DEVNULL
         try:
@@ -1360,9 +1378,8 @@ def _prune_old_jobs_locked() -> list[CellmateJob]:
 
 def _shutdown_all_jobs() -> None:
     global _SHUTTING_DOWN
-    with SHUTDOWN_LOCK:
-        _SHUTTING_DOWN = True
     with JOBS_LOCK:
+        _SHUTTING_DOWN = True
         all_jobs = list(JOBS.values())
     for job in all_jobs:
         if not job.done_event.is_set():
@@ -1581,10 +1598,10 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
             env["PI_TELEMETRY"] = "0"
             cmd = _build_pi_command([_LOCAL_CCR_PI_BIN], gw_model, effort, mapped_tools, prompt, provider="ccr")
         else:
-            pi_base, _ = _find_pi_command()
+            pi_base, pi_label = _find_pi_command()
             if not pi_base:
                 return {
-                    "content": [{"type": "text", "text": "Error: neither pi binary nor npx was found in PATH."}],
+                    "content": [{"type": "text", "text": f"Error: pi runtime unavailable ({pi_label})."}],
                     "isError": True,
                 }
             temp_dir = _prepare_pi_direct_dir(cfg, model, effort)
@@ -1610,6 +1627,8 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
                 "--autocompact",
                 "256k",
                 "--exclude-dynamic-system-prompt-sections",
+                "--setting-sources",
+                "",
                 "--no-session-persistence",
                 "--strict-mcp-config",
                 "--mcp-config",
@@ -1638,13 +1657,30 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
                     ],
                     "isError": True,
                 }
-            claude_bin = _find_claude_binary()
+            if not cfg.api_key and not _is_loopback_url(cfg.base_url):
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Error: backend='claude' requires an API Key for non-loopback endpoints "
+                                "(refusing to fall back to host account credentials)."
+                            ),
+                        }
+                    ],
+                    "isError": True,
+                }
+            claude_bin, claude_err = _find_claude_binary()
             if not claude_bin:
-                return {"content": [{"type": "text", "text": "Error: claude CLI was not found."}], "isError": True}
+                return {"content": [{"type": "text", "text": claude_err or "Error: claude CLI was not found."}], "isError": True}
+            temp_dir = tempfile.mkdtemp(prefix="cellmate-claude-")
+            if os.name != "nt":
+                os.chmod(temp_dir, 0o700)
             claude_effort = "low" if effort in ("off", "minimal") else effort
+            env["CLAUDE_CONFIG_DIR"] = temp_dir
+            env["XDG_CONFIG_HOME"] = temp_dir
             env["ANTHROPIC_BASE_URL"] = cfg.base_url
-            if cfg.api_key:
-                env["ANTHROPIC_API_KEY"] = cfg.api_key
+            env["ANTHROPIC_API_KEY"] = cfg.api_key or "cellmate-no-auth"
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             stdin_payload = prompt
             cmd = [
@@ -1657,6 +1693,8 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
                 "--autocompact",
                 "256k",
                 "--exclude-dynamic-system-prompt-sections",
+                "--setting-sources",
+                "",
                 "--no-session-persistence",
                 "--strict-mcp-config",
                 "--mcp-config",
@@ -1671,12 +1709,6 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
                 cmd += ["--permission-mode", permission_mode]
             if allowed_list:
                 cmd += ["--allowedTools", ",".join(allowed_list)]
-
-    with SHUTDOWN_LOCK:
-        if _SHUTTING_DOWN:
-            if temp_dir:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            return {"content": [{"type": "text", "text": "Error: server is shutting down."}], "isError": True}
 
     job_id = uuid.uuid4().hex[:12]
     job = CellmateJob(
@@ -1695,6 +1727,10 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
     )
     pruned: list[CellmateJob] = []
     with JOBS_LOCK:
+        if _SHUTTING_DOWN:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            return {"content": [{"type": "text", "text": "Error: server is shutting down."}], "isError": True}
         active_count = sum(1 for j in JOBS.values() if not j.done_event.is_set())
         if active_count >= MAX_CONCURRENT_JOBS:
             if temp_dir:
@@ -1719,6 +1755,7 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
     job.start()
     if wait_sec > 0:
         job.done_event.wait(timeout=wait_sec)
+    job._unregister_request()
     return job.build_response()
 
 
@@ -1770,7 +1807,8 @@ def _handle_job_cancel(args: dict[str, Any]) -> dict[str, Any]:
 def _handle_health() -> dict[str, Any]:
     cfg, cfg_err = _resolve_runtime_config()
     _, pi_runtime = _find_pi_command()
-    claude_runtime = _find_claude_binary() or "missing"
+    claude_bin, claude_err = _find_claude_binary()
+    claude_runtime = claude_bin or (claude_err or "missing")
 
     with JOBS_LOCK:
         active_jobs = [j.summary() for j in JOBS.values() if not j.done_event.is_set()]
@@ -2105,6 +2143,7 @@ def main() -> int:
                 continue
             threading.Thread(target=_dispatch_message, args=(msg,), daemon=True).start()
     finally:
+        stop_event.set()
         _shutdown_all_jobs()
     return 0
 

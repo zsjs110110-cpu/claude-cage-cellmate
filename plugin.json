@@ -1,7 +1,7 @@
 {
   "name": "cellmate",
   "displayName": "Cellmate",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Lightweight CLI model relay supporting OpenAI, Anthropic, Gemini, OpenAI-compatible APIs, local Ollama, and local gateways with selectable models and reasoning effort.",
   "icon": "icon.svg",
   "engines": {
@@ -55,7 +55,7 @@
       {
         "id": "api-key",
         "title": "API Key / Token",
-        "description": "Encrypted API key or bearer token for the configured endpoint (leave blank for unauthenticated local servers or local gateway mode).",
+        "description": "Encrypted API key or bearer token for the configured endpoint (leave blank only for unauthenticated loopback servers or local gateway mode).",
         "type": "secret",
         "env": "CELLMATE_API_KEY"
       },

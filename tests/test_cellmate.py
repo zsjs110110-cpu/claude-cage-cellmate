@@ -128,6 +128,7 @@ class CellmateTests(unittest.TestCase):
 
         for bad in (
             "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1;session=abc",
             "https://api.openai.com/v1?key=sk-secret123456",
             "https://api.openai.com/v1#frag",
             "ftp://api.openai.com/v1",
@@ -141,6 +142,11 @@ class CellmateTests(unittest.TestCase):
         secret = "sk-proj-supersecretvalue12345"
         redacted = server._redact_secrets(f"Authorization: Bearer {secret} err={secret}", (secret,))
         self.assertNotIn(secret, redacted)
+        proxy_red = server._redact_secrets("proxy http://alice:hunter2@proxy.local:8080 failed")
+        self.assertNotIn("hunter2", proxy_red)
+        json_red = server._redact_secrets('{"x-api-key": "mysecret987654", "authorization": "Bearer tok987654321"}')
+        self.assertNotIn("mysecret987654", json_red)
+        self.assertNotIn("tok987654321", json_red)
 
         # OpenRouter provider/model prefix must NOT be stripped.
         mid, merr = server._validate_model_id("openai/gpt-4o", "")
@@ -295,8 +301,11 @@ class CellmateTests(unittest.TestCase):
                     "#!/usr/bin/env python3\n"
                     "import json, os, sys\n"
                     "assert 'CELLMATE_API_KEY' not in os.environ\n"
-                    "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
+                    "assert os.environ.get('ANTHROPIC_API_KEY') == 'cellmate-no-auth'\n"
                     "assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ\n"
+                    "assert os.environ.get('CLAUDE_CONFIG_DIR') and os.path.isdir(os.environ['CLAUDE_CONFIG_DIR'])\n"
+                    "assert os.environ.get('XDG_CONFIG_HOME') == os.environ['CLAUDE_CONFIG_DIR']\n"
+                    "assert '--setting-sources' in sys.argv and sys.argv[sys.argv.index('--setting-sources') + 1] == ''\n"
                     "assert '--allowedTools' not in sys.argv\n"
                     "prompt = sys.stdin.read()\n"
                     "assert prompt == '-leading-dash-prompt', repr(prompt)\n"
@@ -472,6 +481,115 @@ class CellmateTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(gc_pid, 0)
             self.assertFalse(os.path.exists(agent_dir))
+
+    def test_claude_empty_key_non_loopback_and_bad_bin_fail_closed(self) -> None:
+        old = os.environ.copy()
+        try:
+            for k in list(os.environ):
+                if k.startswith("CELLMATE_"):
+                    os.environ.pop(k, None)
+            os.environ["CELLMATE_PROTOCOL"] = "anthropic-messages"
+            os.environ["CELLMATE_DEFAULT_MODEL"] = "claude-sonnet-4-6"
+            # Blank URL defaults to https://api.anthropic.com (non-loopback) with blank key -> must fail closed.
+            res1 = server._handle_ask({"prompt": "hi", "backend": "claude"})
+            self.assertTrue(res1["isError"])
+            self.assertIn("non-loopback", res1["content"][0]["text"])
+
+            os.environ["CELLMATE_BASE_URL"] = "https://proxy.example.com"
+            res2 = server._handle_ask({"prompt": "hi", "backend": "claude"})
+            self.assertTrue(res2["isError"])
+            self.assertIn("non-loopback", res2["content"][0]["text"])
+
+            # Explicit nonexistent binary env vars must fail closed (never silently fall back to PATH/npx).
+            os.environ["CELLMATE_PROTOCOL"] = "openai-completions"
+            os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+            os.environ["CELLMATE_PI_BIN"] = "/nonexistent/cellmate-pi-missing"
+            res3 = server._handle_ask({"prompt": "hi", "backend": "pi"})
+            self.assertTrue(res3["isError"])
+            self.assertIn("CELLMATE_PI_BIN", res3["content"][0]["text"])
+
+            os.environ["CELLMATE_PROTOCOL"] = "anthropic-messages"
+            os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9"
+            os.environ["CELLMATE_CLAUDE_BIN"] = "/nonexistent/cellmate-claude-missing"
+            res4 = server._handle_ask({"prompt": "hi", "backend": "claude"})
+            self.assertTrue(res4["isError"])
+            self.assertIn("CELLMATE_CLAUDE_BIN", res4["content"][0]["text"])
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_early_cancel_no_abba_deadlock_and_cleans_log(self) -> None:
+        tmp_dir = tempfile.mkdtemp(prefix="cellmate-early-cancel-")
+        job = server.CellmateJob(
+            job_id="earlycancel1",
+            cmd=[sys.executable, "-c", "pass"],
+            env=server._build_minimal_env(),
+            cwd=None,
+            model="m",
+            effort="medium",
+            timeout_sec=10,
+            temp_dir=tmp_dir,
+            request_id=777,
+        )
+        job.cancel_requested = True
+        with server.JOBS_LOCK:
+            server.JOBS[job.job_id] = job
+            server.REQUEST_TO_JOB[777] = job.job_id
+
+        stop_hammer = threading.Event()
+        errors: list[Exception] = []
+
+        def _hammer() -> None:
+            try:
+                while not stop_hammer.is_set():
+                    with server.JOBS_LOCK:
+                        _ = [j.summary() for j in server.JOBS.values()]
+            except Exception as exc:
+                errors.append(exc)
+
+        t_h = threading.Thread(target=_hammer, daemon=True)
+        t_s = threading.Thread(target=job.start, daemon=True)
+        t_h.start()
+        t_s.start()
+        t_s.join(timeout=3.0)
+        stop_hammer.set()
+        t_h.join(timeout=2.0)
+
+        try:
+            self.assertFalse(t_s.is_alive(), "Deadlock detected in early-cancel path")
+            self.assertEqual(errors, [])
+            self.assertEqual(job.status, "cancelled")
+            self.assertIsNone(job.log_path)
+            self.assertFalse(os.path.exists(tmp_dir))
+            with server.JOBS_LOCK:
+                self.assertNotIn(777, server.REQUEST_TO_JOB)
+        finally:
+            with server.JOBS_LOCK:
+                server.JOBS.pop(job.job_id, None)
+                server.REQUEST_TO_JOB.pop(777, None)
+            server._remove_log_dir()
+
+    def test_shutdown_flag_blocks_new_ask_atomically(self) -> None:
+        old = os.environ.copy()
+        old_shutting = server._SHUTTING_DOWN
+        try:
+            for k in list(os.environ):
+                if k.startswith("CELLMATE_"):
+                    os.environ.pop(k, None)
+            os.environ["CELLMATE_PROTOCOL"] = "openai-completions"
+            os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+            os.environ["CELLMATE_DEFAULT_MODEL"] = "test-model"
+            os.environ["CELLMATE_PI_BIN"] = sys.executable
+            with server.JOBS_LOCK:
+                server._SHUTTING_DOWN = True
+            res = server._handle_ask({"prompt": "hi"})
+            self.assertTrue(res["isError"])
+            self.assertIn("shutting down", res["content"][0]["text"])
+        finally:
+            with server.JOBS_LOCK:
+                server._SHUTTING_DOWN = old_shutting
+            os.environ.clear()
+            os.environ.update(old)
 
     def test_local_gateway_fail_closed_when_claude_wrapper_missing(self) -> None:
         old_resolve = server._resolve_runtime_config
