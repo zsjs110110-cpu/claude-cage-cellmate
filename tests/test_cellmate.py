@@ -129,6 +129,7 @@ class CellmateTests(unittest.TestCase):
         for bad in (
             "https://user:pass@api.openai.com/v1",
             "https://api.openai.com/v1;session=abc",
+            "https://api.openai.com/v1;foo=bar/models",
             "https://api.openai.com/v1?key=sk-secret123456",
             "https://api.openai.com/v1#frag",
             "ftp://api.openai.com/v1",
@@ -606,6 +607,56 @@ class CellmateTests(unittest.TestCase):
         finally:
             server._resolve_runtime_config = old_resolve
             server._is_executable_file = old_exec
+
+    @unittest.skipIf(os.name == "nt", "POSIX normal-exit grandchild cleanup test runs on Linux")
+    def test_posix_normal_leader_exit_reaps_grandchild_inherited_and_closed_stdio(self) -> None:
+        for mode in ("inherit", "closed"):
+            with self.subTest(stdio=mode), tempfile.TemporaryDirectory() as tmp:
+                pid_file = pathlib.Path(tmp) / "gc.pid"
+                dir_file = pathlib.Path(tmp) / "agent_dir.txt"
+                fake_pi = pathlib.Path(tmp) / f"mock_pi_{mode}"
+                stdio_args = "" if mode == "inherit" else ", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
+                fake_pi.write_text(
+                    (
+                        "#!/usr/bin/env python3\n"
+                        "import json, os, subprocess, sys\n"
+                        f"open({str(dir_file)!r}, 'w').write(os.environ['PI_CODING_AGENT_DIR'])\n"
+                        f"gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']{stdio_args})\n"
+                        f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                        "print(json.dumps({'type': 'turn_start'}), flush=True)\n"
+                        "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', "
+                        "'usage': {'input': 5, 'output': 2, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 7}, "
+                        "'content': [{'type': 'text', 'text': 'LEADER_DONE'}]}}), flush=True)\n"
+                        "print(json.dumps({'type': 'agent_end'}), flush=True)\n"
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(fake_pi, 0o755)
+                old = os.environ.copy()
+                try:
+                    for k in list(os.environ):
+                        if k.startswith("CELLMATE_"):
+                            os.environ.pop(k, None)
+                    os.environ["CELLMATE_PROTOCOL"] = "openai-completions"
+                    os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+                    os.environ["CELLMATE_PI_BIN"] = str(fake_pi)
+                    t0 = time.monotonic()
+                    res = server._handle_ask({"prompt": "hi", "model": "m", "wait_sec": 10})
+                    elapsed = time.monotonic() - t0
+                    self.assertFalse(res["isError"], res)
+                    self.assertEqual(res["structuredContent"]["status"], "completed")
+                    self.assertEqual(res["content"][0]["text"], "LEADER_DONE")
+                    self.assertLess(elapsed, 4.0)
+                    gc_pid = int(pid_file.read_text().strip())
+                    agent_dir = dir_file.read_text().strip()
+                    time.sleep(0.15)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(gc_pid, 0)
+                    self.assertFalse(os.path.exists(agent_dir))
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old)
+                    server._remove_log_dir()
 
 
 if __name__ == "__main__":

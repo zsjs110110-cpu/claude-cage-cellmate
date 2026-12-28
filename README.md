@@ -6,7 +6,7 @@
 > - 最初用于**消耗 GPT Pro 订阅每月赠送的 OpenAI API Key 额度**，避免额外赠送额度白白过期；
 > - 现已升级为**双模通用调度器**：支持 OpenAI（Responses / Chat Completions）、**Anthropic、Google Gemini、DeepSeek、OpenRouter、本地 Ollama/vLLM/LM Studio 或任意兼容端点**；
 > - 默认采用极简提示词的 [`@mariozechner/pi-coding-agent@0.73.1`](https://github.com/badlogic/pi-mono)（MIT）作为底层 CLI 后端，显著降低每轮系统提示词和缓存 Token 消耗。
-> - **与市场版的关系**：提交至 `Lee-xeo/cage-plugins` 市场的发布版（`v0.4.3`）仅保留纯标准插件设置直连模式、移除私人系统路径且默认模型留空；本仓库在此基础上额外附带可选的 `vm/` 隔离 CCR 网关模板与 `local_gateway` 兼容逻辑（均已同步 `v0.4.3` 全部安全与并发加固）。
+> - **与市场版的关系**：提交至 `Lee-xeo/cage-plugins` 市场的发布版（`v0.4.4`）仅保留纯标准插件设置直连模式、移除私人系统路径且默认模型留空；本仓库在此基础上额外附带可选的 `vm/` 隔离 CCR 网关模板与 `local_gateway` 兼容逻辑（均已同步 `v0.4.4` 全部安全与并发加固）。
 
 ## 暴露的 MCP 工具
 
@@ -36,12 +36,12 @@
 
 若你在环境内使用 `vm/` 目录下的配套模板部署了 `pi-gpt`、`claude-gpt` 与 `systemd` CCR 网关（OpenAI Key 仅存于 `0700` 专用账户目录，调用方仅持有本地 Token），且未在插件设置覆盖 API Key / Base URL，则本仓库版本会自动切换为 `local_gateway` 模式（默认 `gpt-6.3-astra` / `medium`）。缺失对应 wrapper 时严格 fail-closed 报错，绝不静默回退到普通 Claude 账号。
 
-## 安全加固与权限说明（`v0.4.3`）
+## 安全加固与权限说明（`v0.4.4`）
 
 - **声明权限**：`["files", "commands", "network"]`（默认只读工具 `read,grep,find,ls`；严格白名单校验 `tools` / `allowed_tools`，拒绝 `null`、`-` 前缀、未知项与 `bypassPermissions`；已核对 Cage 环境内 `claude 2.1.330` 支持 `--permission-mode manual` 与 `--setting-sources ""`）。
 - **最小化子进程环境与密钥脱敏**：子进程仅继承基础 OS 环境变量白名单，绝不透传 `CELLMATE_API_KEY` 或无关厂商密钥。`pi` 与 `claude` 直连均使用独立 `0700` 临时配置目录（`PI_CODING_AGENT_DIR` / `CLAUDE_CONFIG_DIR` + `XDG_CONFIG_HOME`），`claude` 直连额外传递 `--setting-sources ""` 并拒绝在空 Key 下访问非 loopback 端点（loopback 无鉴权代理注入占位 Key `cellmate-no-auth`）；显式无效 `CELLMATE_PI_BIN` / `CELLMATE_CLAUDE_BIN` 直接 fail-closed 报错；`claude` 通过 `stdin` 传 prompt，`pi` 使用 `--` 分隔。
 - **防跨源重定向与日志清理**：`/models` 禁止跨源重定向转发鉴权头且限制响应体 `2 MiB`；日志写入本进程独占 `0700` 临时目录（`O_CREAT|O_EXCL|O_NOFOLLOW`、`0600`、上限 `512 KiB`），随淘汰与退出自动清理并对日志/摘要/报错/URL（含代理凭据与 JSON 键名）/回复脱敏。
-- **并发、死锁与关闭清理**：消除 `CellmateJob.start()` 早期取消 ABBA 锁序死锁并清理空日志；`_SHUTTING_DOWN` 统一由 `JOBS_LOCK` 原子保护，杜绝关闭后派生孤儿进程；`main()` 进入 `finally` 立即置位 `stop_event` 防止 EOF 清理被信号中断；`_handle_ask()` 返回前（含 `wait_sec=0`）解除 `REQUEST_TO_JOB` 映射；最大并发作业数 `8`。
+- **并发、死锁与进程组回收**：消除 `CellmateJob.start()` 早期取消 ABBA 锁序死锁并清理空日志；`_SHUTTING_DOWN` 统一由 `JOBS_LOCK` 原子保护；`main()` 进入 `finally` 立即置位 `stop_event`；`_wait_proc()` 使用 POSIX `os.waitid(WNOWAIT)` 在 leader 未 reap 前钉住 PGID 并回收同组残留孙进程（随后 reap 并置空 `self._pgid`）；`_cleanup_temp()` 与 `temp_dir` 注册回滚均为原子/异常安全；`_handle_ask()` 返回前（含 `wait_sec=0`）解除 `REQUEST_TO_JOB` 映射；最大并发作业数 `8`。
 - **遥测与锁定依赖**：缺失本地 `pi` 时回退到精确锁死版本 `npx --yes --package @mariozechner/pi-coding-agent@0.73.1 -- pi`，并强制设置 `PI_TELEMETRY=0`、`PI_OFFLINE=1`。
 
 ## 目录结构

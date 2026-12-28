@@ -21,7 +21,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PINNED_PI_PKG = "@mariozechner/pi-coding-agent@0.73.1"
 
@@ -471,7 +471,7 @@ def _normalize_base_url(protocol: str, raw_url: str) -> tuple[str, str | None]:
         return "", "API Base URL must start with https:// or http:// and include a valid host."
     if parsed.username is not None or parsed.password is not None:
         return "", "API Base URL must not embed credentials; use the API Key setting instead."
-    if parsed.params or parsed.query or parsed.fragment:
+    if parsed.params or ";" in parsed.path or parsed.query or parsed.fragment:
         return "", "API Base URL must not include path parameters, query strings, or fragments; use the API Key setting instead."
     try:
         _ = parsed.port
@@ -816,9 +816,11 @@ class CellmateJob:
         return _redact_secrets(text, self.secrets)
 
     def _cleanup_temp(self) -> None:
-        if self.temp_dir:
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        with self.lock:
+            path = self.temp_dir
             self.temp_dir = None
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
 
     def cleanup_log(self) -> None:
         self._close_log()
@@ -884,6 +886,89 @@ class CellmateJob:
         with JOBS_LOCK:
             if REQUEST_TO_JOB.get(self.request_id) == self.job_id:
                 REQUEST_TO_JOB.pop(self.request_id, None)
+
+    def _has_other_pgid_members(self, pgid: int, leader_pid: int) -> bool:
+        if os.name == "nt":
+            return False
+        if not os.path.isdir("/proc"):
+            # Non-Linux POSIX fallback: assume members may exist so caller cleans up.
+            return True
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return True
+        for name in entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == leader_pid:
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "r", encoding="ascii", errors="ignore") as fh:
+                    stat = fh.read()
+                rparen = stat.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 3 and fields[0] != "Z" and int(fields[2]) == pgid:
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    def _wait_leader_nowait(self, proc: subprocess.Popen[str], timeout_sec: float) -> bool:
+        """Wait for leader exit without reaping on POSIX so its PGID stays pinned."""
+        use_waitid = (
+            os.name != "nt"
+            and hasattr(os, "waitid")
+            and hasattr(os, "P_PID")
+            and hasattr(os, "WEXITED")
+            and hasattr(os, "WNOWAIT")
+            and hasattr(os, "WNOHANG")
+        )
+        if not use_waitid:
+            try:
+                proc.wait(timeout=timeout_sec)
+                return False
+            except subprocess.TimeoutExpired:
+                return True
+
+        deadline = time.monotonic() + timeout_sec
+        delay = 0.01
+        flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+        while True:
+            try:
+                res = os.waitid(os.P_PID, proc.pid, flags)
+            except ChildProcessError:
+                return False
+            if res is not None:
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return True
+            time.sleep(min(delay, rem))
+            if delay < 0.05:
+                delay = min(0.05, delay * 1.5)
+
+    def _reap_pgid_members(self, pgid: int, leader_pid: int, grace_sec: float = 0.5) -> None:
+        if os.name == "nt":
+            return
+        if not self._has_other_pgid_members(pgid, leader_pid):
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        deadline = time.monotonic() + grace_sec
+        has_procfs = os.path.isdir("/proc")
+        while time.monotonic() < deadline:
+            if has_procfs and not self._has_other_pgid_members(pgid, leader_pid):
+                return
+            time.sleep(0.02)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
     def _kill_process_group(self, grace_sec: float = 1.5) -> None:
         with self.lock:
@@ -972,7 +1057,7 @@ class CellmateJob:
                 self.status = "failed"
                 self.launch_error = self._redact(f"Error launching {self.backend} CLI: {exc}")
                 self.finished_at = time.time()
-            self._close_log()
+            self.cleanup_log()
             self._cleanup_temp()
             self._unregister_request()
             self.done_event.set()
@@ -985,7 +1070,7 @@ class CellmateJob:
             self.status = "cancelling" if cancelled_during_spawn else "running"
 
         if cancelled_during_spawn:
-            self._kill_process_group()
+            self._kill_process_group(grace_sec=0.2)
 
         try:
             if self.stdin_payload is not None:
@@ -997,7 +1082,7 @@ class CellmateJob:
             t_err.start()
             t_wait.start()
         except Exception as exc:
-            self._kill_process_group(grace_sec=0.5)
+            self._kill_process_group(grace_sec=0.2)
             try:
                 proc.wait(timeout=2.0)
             except Exception:
@@ -1009,22 +1094,14 @@ class CellmateJob:
                     except Exception:
                         pass
             with self.lock:
+                self._pgid = None
                 self.status = "failed"
                 self.launch_error = self._redact(f"Error starting job monitor threads: {exc}")
                 self.finished_at = time.time()
-            self._close_log()
+            self.cleanup_log()
             self._cleanup_temp()
             self._unregister_request()
             self.done_event.set()
-
-    def _close_log_locked(self) -> None:
-        fh = self._log_file
-        self._log_file = None
-        if fh is not None:
-            try:
-                fh.close()
-            except Exception:
-                pass
 
     def _safe_int(self, val: Any) -> int:
         if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -1181,13 +1258,18 @@ class CellmateJob:
         proc = self.proc
         assert proc is not None
         try:
-            timed_out = False
-            try:
-                rc = proc.wait(timeout=self.timeout_sec)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                self._kill_process_group()
-                rc = proc.wait()
+            timed_out = self._wait_leader_nowait(proc, self.timeout_sec)
+            with self.lock:
+                pgid = self._pgid
+            if timed_out:
+                self._kill_process_group(grace_sec=0.5)
+            elif os.name != "nt" and pgid is not None:
+                # Reap any surviving same-PGID grandchildren while the leader is still un-reaped.
+                self._reap_pgid_members(pgid, proc.pid, grace_sec=0.5)
+
+            rc = proc.wait()
+            with self.lock:
+                self._pgid = None
 
             t_out.join(timeout=5.0)
             t_err.join(timeout=5.0)
@@ -1580,6 +1662,7 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
 
     env = _build_minimal_env()
     temp_dir: str | None = None
+    registered = False
     stdin_payload: str | None = None
     secrets_list: list[str] = [cfg.api_key] if cfg.api_key else []
     if cfg.mode == "local_gateway":
@@ -1588,166 +1671,167 @@ def _handle_ask(args: dict[str, Any], request_id: Any = None) -> dict[str, Any]:
             secrets_list.append(gw_tok)
     secrets = tuple(secrets_list)
 
-    if backend == "pi":
-        if cfg.mode == "local_gateway":
-            # Fail closed: never silently switch upstream when local wrapper is missing.
-            if not _is_executable_file(_LOCAL_CCR_PI_BIN):
-                return {"content": [{"type": "text", "text": "Error: local gateway pi wrapper is missing or not executable."}], "isError": True}
-            gw_model = model[len("openai/") :] if model.startswith("openai/") else model
-            env["PI_OFFLINE"] = "1"
-            env["PI_TELEMETRY"] = "0"
-            cmd = _build_pi_command([_LOCAL_CCR_PI_BIN], gw_model, effort, mapped_tools, prompt, provider="ccr")
-        else:
-            pi_base, pi_label = _find_pi_command()
-            if not pi_base:
-                return {
-                    "content": [{"type": "text", "text": f"Error: pi runtime unavailable ({pi_label})."}],
-                    "isError": True,
-                }
-            temp_dir = _prepare_pi_direct_dir(cfg, model, effort)
-            env["PI_CODING_AGENT_DIR"] = temp_dir
-            env["PI_OFFLINE"] = "1"
-            env["PI_TELEMETRY"] = "0"
-            env["CELLMATE_RUNTIME_KEY"] = cfg.api_key or "cellmate-no-auth"
-            cmd = _build_pi_command(pi_base, model, effort, mapped_tools, prompt)
-    else:
-        if cfg.mode == "local_gateway":
-            # Fail closed: never fall back to host claude CLI when local gateway wrapper is missing.
-            if not _is_executable_file(_LOCAL_CCR_CLAUDE_BIN):
-                return {"content": [{"type": "text", "text": "Error: local gateway claude wrapper is missing or not executable."}], "isError": True}
-            gw_model = model[len("openai/") :] if model.startswith("openai/") else model
-            claude_effort = "low" if effort in ("off", "minimal") else effort
-            env["CLAUDE_GPT_MODEL"] = f"openai/{gw_model}"
-            stdin_payload = prompt
-            cmd = [
-                _LOCAL_CCR_CLAUDE_BIN,
-                "-p",
-                "--effort",
-                claude_effort,
-                "--autocompact",
-                "256k",
-                "--exclude-dynamic-system-prompt-sections",
-                "--setting-sources",
-                "",
-                "--no-session-persistence",
-                "--strict-mcp-config",
-                "--mcp-config",
-                '{"mcpServers":{}}',
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--tools",
-                ",".join(mapped_tools) if mapped_tools else "",
-            ]
-            if permission_mode:
-                cmd += ["--permission-mode", permission_mode]
-            if allowed_list:
-                cmd += ["--allowedTools", ",".join(allowed_list)]
-        else:
-            if cfg.protocol != "anthropic-messages":
-                return {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                f"Direct mode with protocol={cfg.protocol} requires backend='pi'. "
-                                "Switch protocol to anthropic-messages to use backend='claude'."
-                            ),
-                        }
-                    ],
-                    "isError": True,
-                }
-            if not cfg.api_key and not _is_loopback_url(cfg.base_url):
-                return {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Error: backend='claude' requires an API Key for non-loopback endpoints "
-                                "(refusing to fall back to host account credentials)."
-                            ),
-                        }
-                    ],
-                    "isError": True,
-                }
-            claude_bin, claude_err = _find_claude_binary()
-            if not claude_bin:
-                return {"content": [{"type": "text", "text": claude_err or "Error: claude CLI was not found."}], "isError": True}
-            temp_dir = tempfile.mkdtemp(prefix="cellmate-claude-")
-            if os.name != "nt":
-                os.chmod(temp_dir, 0o700)
-            claude_effort = "low" if effort in ("off", "minimal") else effort
-            env["CLAUDE_CONFIG_DIR"] = temp_dir
-            env["XDG_CONFIG_HOME"] = temp_dir
-            env["ANTHROPIC_BASE_URL"] = cfg.base_url
-            env["ANTHROPIC_API_KEY"] = cfg.api_key or "cellmate-no-auth"
-            env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-            stdin_payload = prompt
-            cmd = [
-                claude_bin,
-                "--model",
-                model,
-                "-p",
-                "--effort",
-                claude_effort,
-                "--autocompact",
-                "256k",
-                "--exclude-dynamic-system-prompt-sections",
-                "--setting-sources",
-                "",
-                "--no-session-persistence",
-                "--strict-mcp-config",
-                "--mcp-config",
-                '{"mcpServers":{}}',
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--tools",
-                ",".join(mapped_tools) if mapped_tools else "",
-            ]
-            if permission_mode:
-                cmd += ["--permission-mode", permission_mode]
-            if allowed_list:
-                cmd += ["--allowedTools", ",".join(allowed_list)]
-
-    job_id = uuid.uuid4().hex[:12]
-    job = CellmateJob(
-        job_id,
-        cmd,
-        env,
-        cwd,
-        model,
-        effort,
-        timeout_sec,
-        backend=backend,
-        temp_dir=temp_dir,
-        stdin_payload=stdin_payload,
-        secrets=secrets,
-        request_id=request_id,
-    )
-    pruned: list[CellmateJob] = []
-    with JOBS_LOCK:
-        if _SHUTTING_DOWN:
-            if temp_dir:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            return {"content": [{"type": "text", "text": "Error: server is shutting down."}], "isError": True}
-        active_count = sum(1 for j in JOBS.values() if not j.done_event.is_set())
-        if active_count >= MAX_CONCURRENT_JOBS:
-            if temp_dir:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": f"Error: maximum concurrent jobs limit ({MAX_CONCURRENT_JOBS}) reached.",
+    try:
+        if backend == "pi":
+            if cfg.mode == "local_gateway":
+                # Fail closed: never silently switch upstream when local wrapper is missing.
+                if not _is_executable_file(_LOCAL_CCR_PI_BIN):
+                    return {"content": [{"type": "text", "text": "Error: local gateway pi wrapper is missing or not executable."}], "isError": True}
+                gw_model = model[len("openai/") :] if model.startswith("openai/") else model
+                env["PI_OFFLINE"] = "1"
+                env["PI_TELEMETRY"] = "0"
+                cmd = _build_pi_command([_LOCAL_CCR_PI_BIN], gw_model, effort, mapped_tools, prompt, provider="ccr")
+            else:
+                pi_base, pi_label = _find_pi_command()
+                if not pi_base:
+                    return {
+                        "content": [{"type": "text", "text": f"Error: pi runtime unavailable ({pi_label})."}],
+                        "isError": True,
                     }
-                ],
-                "isError": True,
-            }
-        pruned = _prune_old_jobs_locked()
-        JOBS[job_id] = job
-        if request_id is not None:
-            REQUEST_TO_JOB[request_id] = job_id
+                temp_dir = _prepare_pi_direct_dir(cfg, model, effort)
+                env["PI_CODING_AGENT_DIR"] = temp_dir
+                env["PI_OFFLINE"] = "1"
+                env["PI_TELEMETRY"] = "0"
+                env["CELLMATE_RUNTIME_KEY"] = cfg.api_key or "cellmate-no-auth"
+                cmd = _build_pi_command(pi_base, model, effort, mapped_tools, prompt)
+        else:
+            if cfg.mode == "local_gateway":
+                # Fail closed: never fall back to host claude CLI when local gateway wrapper is missing.
+                if not _is_executable_file(_LOCAL_CCR_CLAUDE_BIN):
+                    return {"content": [{"type": "text", "text": "Error: local gateway claude wrapper is missing or not executable."}], "isError": True}
+                gw_model = model[len("openai/") :] if model.startswith("openai/") else model
+                claude_effort = "low" if effort in ("off", "minimal") else effort
+                env["CLAUDE_GPT_MODEL"] = f"openai/{gw_model}"
+                stdin_payload = prompt
+                cmd = [
+                    _LOCAL_CCR_CLAUDE_BIN,
+                    "-p",
+                    "--effort",
+                    claude_effort,
+                    "--autocompact",
+                    "256k",
+                    "--exclude-dynamic-system-prompt-sections",
+                    "--setting-sources",
+                    "",
+                    "--no-session-persistence",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    '{"mcpServers":{}}',
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--tools",
+                    ",".join(mapped_tools) if mapped_tools else "",
+                ]
+                if permission_mode:
+                    cmd += ["--permission-mode", permission_mode]
+                if allowed_list:
+                    cmd += ["--allowedTools", ",".join(allowed_list)]
+            else:
+                if cfg.protocol != "anthropic-messages":
+                    return {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"Direct mode with protocol={cfg.protocol} requires backend='pi'. "
+                                    "Switch protocol to anthropic-messages to use backend='claude'."
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    }
+                if not cfg.api_key and not _is_loopback_url(cfg.base_url):
+                    return {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Error: backend='claude' requires an API Key for non-loopback endpoints "
+                                    "(refusing to fall back to host account credentials)."
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    }
+                claude_bin, claude_err = _find_claude_binary()
+                if not claude_bin:
+                    return {"content": [{"type": "text", "text": claude_err or "Error: claude CLI was not found."}], "isError": True}
+                temp_dir = tempfile.mkdtemp(prefix="cellmate-claude-")
+                if os.name != "nt":
+                    os.chmod(temp_dir, 0o700)
+                claude_effort = "low" if effort in ("off", "minimal") else effort
+                env["CLAUDE_CONFIG_DIR"] = temp_dir
+                env["XDG_CONFIG_HOME"] = temp_dir
+                env["ANTHROPIC_BASE_URL"] = cfg.base_url
+                env["ANTHROPIC_API_KEY"] = cfg.api_key or "cellmate-no-auth"
+                env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+                stdin_payload = prompt
+                cmd = [
+                    claude_bin,
+                    "--model",
+                    model,
+                    "-p",
+                    "--effort",
+                    claude_effort,
+                    "--autocompact",
+                    "256k",
+                    "--exclude-dynamic-system-prompt-sections",
+                    "--setting-sources",
+                    "",
+                    "--no-session-persistence",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    '{"mcpServers":{}}',
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--tools",
+                    ",".join(mapped_tools) if mapped_tools else "",
+                ]
+                if permission_mode:
+                    cmd += ["--permission-mode", permission_mode]
+                if allowed_list:
+                    cmd += ["--allowedTools", ",".join(allowed_list)]
+
+        job_id = uuid.uuid4().hex[:12]
+        job = CellmateJob(
+            job_id,
+            cmd,
+            env,
+            cwd,
+            model,
+            effort,
+            timeout_sec,
+            backend=backend,
+            temp_dir=temp_dir,
+            stdin_payload=stdin_payload,
+            secrets=secrets,
+            request_id=request_id,
+        )
+        pruned: list[CellmateJob] = []
+        with JOBS_LOCK:
+            if _SHUTTING_DOWN:
+                return {"content": [{"type": "text", "text": "Error: server is shutting down."}], "isError": True}
+            active_count = sum(1 for j in JOBS.values() if not j.done_event.is_set())
+            if active_count >= MAX_CONCURRENT_JOBS:
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Error: maximum concurrent jobs limit ({MAX_CONCURRENT_JOBS}) reached.",
+                        }
+                    ],
+                    "isError": True,
+                }
+            pruned = _prune_old_jobs_locked()
+            JOBS[job_id] = job
+            if request_id is not None:
+                REQUEST_TO_JOB[request_id] = job_id
+            registered = True
+    finally:
+        if not registered and temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     for old_job in pruned:
         old_job.cleanup_log()
