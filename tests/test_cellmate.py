@@ -658,6 +658,76 @@ class CellmateTests(unittest.TestCase):
                     os.environ.update(old)
                     server._remove_log_dir()
 
+    def test_prepare_pi_direct_dir_rolls_back_on_write_error(self) -> None:
+        created: list[str] = []
+        orig_mkdtemp = server.tempfile.mkdtemp
+        orig_dump = server.json.dump
+
+        def _track_mkdtemp(*args: object, **kwargs: object) -> str:
+            path = orig_mkdtemp(*args, **kwargs)
+            created.append(path)
+            return path
+
+        def _fail_dump(*args: object, **kwargs: object) -> None:
+            raise OSError("disk full")
+
+        try:
+            server.tempfile.mkdtemp = _track_mkdtemp  # type: ignore[assignment]
+            server.json.dump = _fail_dump  # type: ignore[assignment]
+            cfg = server.RuntimeConfig("direct", "openai-completions", "http://127.0.0.1:9/v1", "", "m", [])
+            with self.assertRaises(OSError):
+                server._prepare_pi_direct_dir(cfg, "m", "medium")
+            self.assertEqual(len(created), 1)
+            self.assertFalse(os.path.exists(created[0]))
+        finally:
+            server.tempfile.mkdtemp = orig_mkdtemp
+            server.json.dump = orig_dump
+
+    @unittest.skipIf(os.name == "nt", "POSIX handoff SIGKILL test runs on Linux")
+    def test_posix_reap_pgid_unconditional_sigkill_even_if_proc_scan_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = pathlib.Path(tmp) / "gc.pid"
+            fake_pi = pathlib.Path(tmp) / "mock_handoff"
+            fake_pi.write_text(
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, subprocess, sys\n"
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                    "print(json.dumps({'type': 'turn_start'}), flush=True)\n"
+                    "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', "
+                    "'usage': {'input': 3, 'output': 1, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 4}, "
+                    "'content': [{'type': 'text', 'text': 'HANDOFF_OK'}]}}), flush=True)\n"
+                    "print(json.dumps({'type': 'agent_end'}), flush=True)\n"
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(fake_pi, 0o755)
+            old_has = server.CellmateJob._has_other_pgid_members
+            old_env = os.environ.copy()
+            try:
+                # Simulate non-atomic /proc scan missing a newly spawned child B after A exited.
+                server.CellmateJob._has_other_pgid_members = lambda self, pgid, leader_pid: False  # type: ignore[method-assign]
+                for k in list(os.environ):
+                    if k.startswith("CELLMATE_"):
+                        os.environ.pop(k, None)
+                os.environ["CELLMATE_PROTOCOL"] = "openai-completions"
+                os.environ["CELLMATE_BASE_URL"] = "http://127.0.0.1:9/v1"
+                os.environ["CELLMATE_PI_BIN"] = str(fake_pi)
+                res = server._handle_ask({"prompt": "hi", "model": "m", "wait_sec": 10})
+                self.assertFalse(res["isError"], res)
+                self.assertEqual(res["content"][0]["text"], "HANDOFF_OK")
+                gc_pid = int(pid_file.read_text().strip())
+                time.sleep(0.15)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+            finally:
+                server.CellmateJob._has_other_pgid_members = old_has  # type: ignore[method-assign]
+                os.environ.clear()
+                os.environ.update(old_env)
+                server._remove_log_dir()
+
 
 if __name__ == "__main__":
     unittest.main()

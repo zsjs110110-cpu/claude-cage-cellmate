@@ -21,7 +21,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PINNED_PI_PKG = "@mariozechner/pi-coding-agent@0.73.1"
 
@@ -693,45 +693,49 @@ def _fetch_direct_models(cfg: RuntimeConfig) -> tuple[list[str], str | None]:
 
 def _prepare_pi_direct_dir(cfg: RuntimeConfig, model: str, effort: str) -> str:
     agent_dir = tempfile.mkdtemp(prefix="cellmate-pi-")
-    if os.name != "nt":
-        os.chmod(agent_dir, 0o700)
-    settings_obj = {
-        "compaction": {
-            "enabled": True,
-            "reserveTokens": 16384,
-            "keepRecentTokens": 20000,
-        },
-        "quietStartup": True,
-    }
-    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as fh:
-        json.dump(settings_obj, fh, ensure_ascii=False, indent=2)
-
-    all_ids = [model] + [m for m in cfg.custom_models if m != model]
-    model_defs = [
-        {
-            "id": mid,
-            "name": mid,
-            "reasoning": effort != "off",
-            "input": ["text"],
-            "contextWindow": 128000,
-            "maxTokens": 16384,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    try:
+        if os.name != "nt":
+            os.chmod(agent_dir, 0o700)
+        settings_obj = {
+            "compaction": {
+                "enabled": True,
+                "reserveTokens": 16384,
+                "keepRecentTokens": 20000,
+            },
+            "quietStartup": True,
         }
-        for mid in all_ids
-    ]
-    models_obj = {
-        "providers": {
-            "cellmate": {
-                "baseUrl": cfg.base_url,
-                "api": cfg.protocol,
-                "apiKey": "CELLMATE_RUNTIME_KEY",
-                "models": model_defs,
+        with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as fh:
+            json.dump(settings_obj, fh, ensure_ascii=False, indent=2)
+
+        all_ids = [model] + [m for m in cfg.custom_models if m != model]
+        model_defs = [
+            {
+                "id": mid,
+                "name": mid,
+                "reasoning": effort != "off",
+                "input": ["text"],
+                "contextWindow": 128000,
+                "maxTokens": 16384,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }
+            for mid in all_ids
+        ]
+        models_obj = {
+            "providers": {
+                "cellmate": {
+                    "baseUrl": cfg.base_url,
+                    "api": cfg.protocol,
+                    "apiKey": "CELLMATE_RUNTIME_KEY",
+                    "models": model_defs,
+                }
             }
         }
-    }
-    with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
-        json.dump(models_obj, fh, ensure_ascii=False, indent=2)
-    return agent_dir
+        with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
+            json.dump(models_obj, fh, ensure_ascii=False, indent=2)
+        return agent_dir
+    except Exception:
+        shutil.rmtree(agent_dir, ignore_errors=True)
+        raise
 
 
 def _open_private_log(job_id: str) -> tuple[str | None, Any]:
@@ -783,6 +787,7 @@ class CellmateJob:
         self.exit_code: int | None = None
         self.proc: subprocess.Popen[str] | None = None
         self._pgid: int | None = None
+        self._pgid_lock = threading.Lock()
         self.done_event = threading.Event()
         self.lock = threading.Lock()
         self.assistant_texts: list[str] = []
@@ -950,39 +955,52 @@ class CellmateJob:
             if delay < 0.05:
                 delay = min(0.05, delay * 1.5)
 
+    def _leader_exited_nowait(self, proc: subprocess.Popen[str]) -> bool:
+        if (
+            os.name != "nt"
+            and hasattr(os, "waitid")
+            and hasattr(os, "P_PID")
+            and hasattr(os, "WEXITED")
+            and hasattr(os, "WNOWAIT")
+            and hasattr(os, "WNOHANG")
+        ):
+            try:
+                return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+            except ChildProcessError:
+                return True
+        return proc.poll() is not None
+
     def _reap_pgid_members(self, pgid: int, leader_pid: int, grace_sec: float = 0.5) -> None:
         if os.name == "nt":
             return
-        if not self._has_other_pgid_members(pgid, leader_pid):
-            return
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        deadline = time.monotonic() + grace_sec
-        has_procfs = os.path.isdir("/proc")
-        while time.monotonic() < deadline:
-            if has_procfs and not self._has_other_pgid_members(pgid, leader_pid):
-                return
-            time.sleep(0.02)
+        if self._has_other_pgid_members(pgid, leader_pid):
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            deadline = time.monotonic() + grace_sec
+            has_procfs = os.path.isdir("/proc")
+            while time.monotonic() < deadline:
+                if has_procfs and not self._has_other_pgid_members(pgid, leader_pid):
+                    break
+                time.sleep(0.02)
+        # Always send SIGKILL while the leader is pinned by WNOWAIT so a process-group
+        # handoff (member A forks B then exits during /proc scan) cannot escape cleanup.
         try:
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
-    def _kill_process_group(self, grace_sec: float = 1.5) -> None:
-        with self.lock:
-            proc = self.proc
-            pgid = self._pgid
+    def _kill_pgid_unlocked(self, proc: subprocess.Popen[str] | None, pgid: int | None, grace_sec: float) -> None:
         if os.name != "nt" and pgid is not None:
             try:
                 os.killpg(pgid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
             if proc is not None and grace_sec > 0:
-                deadline = time.time() + grace_sec
-                while time.time() < deadline and proc.poll() is None:
-                    time.sleep(0.05)
+                deadline = time.monotonic() + grace_sec
+                while time.monotonic() < deadline and not self._leader_exited_nowait(proc):
+                    time.sleep(0.02)
             try:
                 os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
@@ -994,14 +1012,23 @@ class CellmateJob:
             proc.terminate()
         except Exception:
             pass
-        deadline = time.time() + grace_sec
-        while time.time() < deadline and proc.poll() is None:
+        deadline = time.monotonic() + grace_sec
+        while time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.05)
         if proc.poll() is None:
             try:
                 proc.kill()
             except Exception:
                 pass
+
+    def _kill_process_group(self, grace_sec: float = 1.5) -> None:
+        with self._pgid_lock:
+            with self.lock:
+                proc = self.proc
+                pgid = self._pgid
+            if proc is None and pgid is None:
+                return
+            self._kill_pgid_unlocked(proc, pgid, grace_sec=grace_sec)
 
     def _write_stdin(self) -> None:
         proc = self.proc
@@ -1082,11 +1109,16 @@ class CellmateJob:
             t_err.start()
             t_wait.start()
         except Exception as exc:
-            self._kill_process_group(grace_sec=0.2)
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
+            with self._pgid_lock:
+                with self.lock:
+                    pgid = self._pgid
+                self._kill_pgid_unlocked(proc, pgid, grace_sec=0.2)
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                with self.lock:
+                    self._pgid = None
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
@@ -1094,7 +1126,6 @@ class CellmateJob:
                     except Exception:
                         pass
             with self.lock:
-                self._pgid = None
                 self.status = "failed"
                 self.launch_error = self._redact(f"Error starting job monitor threads: {exc}")
                 self.finished_at = time.time()
@@ -1259,17 +1290,20 @@ class CellmateJob:
         assert proc is not None
         try:
             timed_out = self._wait_leader_nowait(proc, self.timeout_sec)
-            with self.lock:
-                pgid = self._pgid
-            if timed_out:
-                self._kill_process_group(grace_sec=0.5)
-            elif os.name != "nt" and pgid is not None:
-                # Reap any surviving same-PGID grandchildren while the leader is still un-reaped.
-                self._reap_pgid_members(pgid, proc.pid, grace_sec=0.5)
-
-            rc = proc.wait()
-            with self.lock:
-                self._pgid = None
+            with self._pgid_lock:
+                with self.lock:
+                    pgid = self._pgid
+                if os.name != "nt" and pgid is not None:
+                    if timed_out:
+                        self._kill_pgid_unlocked(proc, pgid, grace_sec=0.5)
+                    else:
+                        # Reap any surviving same-PGID grandchildren while the leader is still un-reaped.
+                        self._reap_pgid_members(pgid, proc.pid, grace_sec=0.5)
+                elif timed_out:
+                    self._kill_pgid_unlocked(proc, None, grace_sec=0.5)
+                rc = proc.wait()
+                with self.lock:
+                    self._pgid = None
 
             t_out.join(timeout=5.0)
             t_err.join(timeout=5.0)
